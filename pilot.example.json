@@ -1,0 +1,18 @@
+{
+  "regions": "all",
+  "thresholds": {"warn_percent": 80, "critical_percent": 90},
+  "rules": [
+    {"service": "database", "limit": "exadata-*-server-*", "warn_remaining": 1, "critical_remaining": 0},
+    {"service": "compute", "limit": "standard-e5-core-count", "warn_remaining": 16},
+    {"service": "block-storage", "limit": "total-storage-gb", "warn_remaining": 2000},
+    {"service": "load-balancer", "limit": "*bandwidth*", "warn_percent": 75},
+    {"service": "identity", "limit": "policies-count", "warn_remaining": 5},
+    {"service": "email*", "limit": "max-emails-day", "warn_percent": 75},
+    {"service": "regions", "limit": "subscribed-region-count", "warn_remaining": 1},
+    {"service": "ocir", "limit": "*", "warn_percent": 75, "critical_percent": 90}
+  ],
+  "ocir": {"enabled": true, "complete_regional_inventory": false},
+  "email": {"enabled": false},
+  "complete_policy_inventory": false,
+  "stale_after_hours": 24
+}

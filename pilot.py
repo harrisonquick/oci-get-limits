@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Scan OCI service limits, render a private dashboard and deliver state changes."""
+import argparse
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+
+BASE = Path(__file__).resolve().parent
+DEFAULT_DIR = Path.home() / ".local/state/oci-limit-pilot"
+DEFAULT_POLICY = {"warn_percent": 80, "critical_percent": 90,
+                  "warn_remaining": None, "critical_remaining": None, "enabled": True}
+MATCH_KEYS = {"service", "limit", "region", "scope", "kind", "compartment", "subscription"}
+DEFAULT_RULES = [{"service": "database", "limit": "exadata-*-server-*",
+                  "warn_remaining": 1, "critical_remaining": 0}]
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def finite(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def validate_policy(policy):
+    for key, value in policy.items():
+        if key == "enabled":
+            if type(value) is not bool:
+                raise ValueError("enabled must be true or false")
+        elif value is None and key.endswith("_remaining"):
+            continue
+        elif not finite(value) or value < 0 or (key.endswith("_percent") and value > 100):
+            raise ValueError(f"Invalid threshold for {key}")
+    if policy["warn_percent"] > policy["critical_percent"]:
+        raise ValueError("warn_percent must be at or below critical_percent")
+    warn, critical = policy["warn_remaining"], policy["critical_remaining"]
+    if warn is not None and critical is not None and warn < critical:
+        raise ValueError("warn_remaining must be at or above critical_remaining")
+
+
+def settings(path=None):
+    cfg = json.loads(Path(path).expanduser().read_text()) if path else {}
+    allowed = {"regions", "services", "compartments", "subscription_id", "thresholds",
+               "rules", "ocir", "notifications", "stale_after_hours", "email", "complete_policy_inventory"}
+    if not isinstance(cfg, dict) or set(cfg) - allowed:
+        raise ValueError("Unrecognized top-level setting in pilot configuration")
+    for key in ("services", "compartments"):
+        value = cfg.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(x, str) and x for x in value):
+            raise ValueError(f"{key} must be a list of nonempty names or identifiers")
+    regions = cfg.get("regions", "all")
+    if regions != "all" and not (isinstance(regions, list) and regions
+                                  and all(isinstance(x, str) and x.strip() for x in regions)):
+        raise ValueError("regions must be 'all' or a nonempty list of region names")
+    if "subscription_id" in cfg and not isinstance(cfg["subscription_id"], str):
+        raise ValueError("subscription_id must be a subscription OCID")
+    if type(cfg.get("complete_policy_inventory", False)) is not bool:
+        raise ValueError("complete_policy_inventory must be a boolean")
+    ocir = cfg.get("ocir", {})
+    cap_fields = {"complete_regional_inventory", "repository_limit", "images_per_repository_limit", "storage_gb_limit"}
+    if not isinstance(ocir, dict) or set(ocir) - cap_fields - {"enabled", "region_overrides"}:
+        raise ValueError("Unrecognized OCIR setting")
+    if type(ocir.get("enabled", True)) is not bool or not isinstance(ocir.get("region_overrides", {}), dict):
+        raise ValueError("Invalid OCIR enabled flag or regional overrides")
+    for override in ocir.get("region_overrides", {}).values():
+        if not isinstance(override, dict) or set(override) - cap_fields:
+            raise ValueError("Unrecognized OCIR regional override")
+    email = cfg.get("email", {})
+    if not isinstance(email, dict) or set(email) - {"enabled", "compartments", "daily_limits", "complete_regional_visibility"}:
+        raise ValueError("Unrecognized email setting")
+    custom = cfg.get("thresholds", {})
+    if not isinstance(custom, dict) or set(custom) - DEFAULT_POLICY.keys():
+        raise ValueError("Unrecognized thresholds setting")
+    default = {**DEFAULT_POLICY, **custom}
+    validate_policy(default)
+    rules = cfg.get("rules", [])
+    if not isinstance(rules, list):
+        raise ValueError("rules must be a list")
+    for rule in rules:
+        if not isinstance(rule, dict) or not MATCH_KEYS.intersection(rule) or set(rule) - MATCH_KEYS - DEFAULT_POLICY.keys() - {"draft"}:
+            raise ValueError("Each rule needs a valid scope selector and threshold fields")
+        if any(not isinstance(rule[k], str) for k in MATCH_KEYS.intersection(rule)):
+            raise ValueError("Rule selectors must be strings")
+        validate_policy({**default, **{k: v for k, v in rule.items() if k in DEFAULT_POLICY}})
+        draft = rule.get("draft")
+        if draft is not None and (not isinstance(draft, dict) or set(draft) != {"total", "reason"}
+                                  or type(draft["total"]) is not int or draft["total"] <= 0
+                                  or not isinstance(draft["reason"], str) or not draft["reason"].strip()):
+            raise ValueError("A rule draft needs a positive integer total and a business reason")
+    notifications = cfg.get("notifications", {})
+    if not isinstance(notifications, dict) or set(notifications) - {"topic_id", "region"}:
+        raise ValueError("notifications accepts a topic_id and region")
+    if notifications and not all(isinstance(notifications.get(k), str) and notifications[k].strip() for k in ("topic_id", "region")):
+        raise ValueError("Configure both the existing Notifications topic_id and its region")
+    hours = cfg.get("stale_after_hours", 24)
+    if not finite(hours) or hours <= 0:
+        raise ValueError("stale_after_hours must be positive")
+    return {**cfg, "thresholds": default, "rules": DEFAULT_RULES + rules, "regions": regions,
+            "notifications": notifications, "stale_after_hours": hours}
+
+
+def policy_for(row, cfg):
+    policy = cfg["thresholds"].copy()
+    for rule in cfg["rules"]:
+        if all(fnmatchcase(str(row.get(k) or ""), rule[k]) for k in MATCH_KEYS.intersection(rule)):
+            policy.update((k, v) for k, v in rule.items() if k in DEFAULT_POLICY)
+    validate_policy(policy)
+    return policy
+
+
+def prepare_configured_drafts(conn, cfg):
+    from pilot_requests import save_draft
+    rules = [r for r in cfg["rules"] if "draft" in r]
+    if not rules:
+        return
+    for raw, in conn.execute("SELECT data FROM observations").fetchall():
+        row = json.loads(raw)
+        if (row["level"] not in ("Warning", "Critical") or row["kind"] != "service_limit"
+                or row.get("eligible") is not True or row.get("compartment") != row["tenancy"]):
+            continue
+        suggestion = None
+        for rule in rules:
+            if all(fnmatchcase(str(row.get(k) or ""), rule[k]) for k in MATCH_KEYS.intersection(rule)):
+                suggestion = rule["draft"]
+        if suggestion and suggestion["total"] > row["maximum"]:
+            save_draft(conn, row, suggestion["total"], suggestion["reason"])
+
+
+def classify(row, policy):
+    used, maximum = row.get("used"), row.get("maximum")
+    if row["status"] != "measured" or not finite(used) or used < 0 or not finite(maximum) or maximum < 0:
+        return "Coverage", None, None
+    if maximum == 0:
+        if used > 0:
+            return ("Critical" if policy["enabled"] else "Muted"), None, -used
+        return "No allocation", None, 0
+    percent, remaining = 100 * used / maximum, maximum - used
+    if not policy["enabled"]:
+        return "Muted", percent, remaining
+    for name, prefix in (("Critical", "critical"), ("Warning", "warn")):
+        headroom = policy[prefix + "_remaining"]
+        if percent >= policy[prefix + "_percent"] or (headroom is not None and remaining <= headroom):
+            return name, percent, remaining
+    return "Healthy", percent, remaining
+
+
+def family(row):
+    service, name = row["service"].lower(), row["limit"].lower()
+    if service == "ocir":
+        return "Container Registry"
+    if "exadata" in name and "server" in name:
+        return "Exadata servers"
+    if service == "compute" and any(s in name for s in ("standard-e3-", "standard-e5-")):
+        return "Compute E3 / E5"
+    if service == "block-storage" and any(s in name for s in ("storage", "boot", "volume")):
+        return "Block and boot volumes"
+    if "email" in service and any(s in name for s in ("email", "accepted", "sendrate")):
+        return "Email Delivery"
+    if "identity" in service and ("polic" in name or "statements" in name):
+        return "IAM policies"
+    if "region" in name and ("subscr" in name or service == "regions"):
+        return "Region subscriptions"
+    if service == "load-balancer" and ("bandwidth" in name or "flex" in name):
+        return "Flexible load balancers"
+    if service == "database" and any(s in name for s in ("e5", "ocpu", "storage")):
+        return "Database rollout capacity"
+    if "connect" in service and "cross-connect" in name:
+        return "FastConnect"
+    return ""
+
+
+def row_id(row):
+    keys = ("tenancy", "service", "limit", "region", "availability_domain", "compartment",
+            "subscription", "scope", "kind")
+    key = json.dumps([row.get(k) or "" for k in keys], separators=(",", ":"))
+    return hashlib.sha256(key.encode()).hexdigest()[:24]
+
+
+def database(directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    conn = sqlite3.connect(directory / "state.sqlite3", timeout=30)
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS levels (id TEXT PRIMARY KEY, level TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS events (
+            seq INTEGER PRIMARY KEY, id TEXT NOT NULL, happened TEXT NOT NULL, level TEXT NOT NULL,
+            body TEXT NOT NULL, topic TEXT, topic_region TEXT, sent TEXT
+        );
+    """)
+    return conn
+
+
+def meta(conn, key):
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def put_meta(conn, key, value):
+    conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, json.dumps(value)))
+
+
+def bind_scan(conn, principal):
+    previous = meta(conn, "principal")
+    if previous is not None and previous != principal:
+        raise ValueError("This state directory belongs to another scanning identity. Select a separate --state-dir.")
+
+
+def store_scan(conn, observations, cfg, principal, regions, now):
+    bind_scan(conn, principal)
+    topic = cfg["notifications"]
+    seen = set()
+    scope = {k: cfg.get(k) for k in ("regions", "services", "compartments", "subscription_id", "ocir", "email")}
+    previous_topic = meta(conn, "topic") or {}
+    changed_topic = topic != previous_topic
+    previous = {i: json.loads(data) for i, data in conn.execute("SELECT id,data FROM observations")}
+    gaps = {(r["region"], r["service"]) for r in observations
+            if r["kind"] == "coverage" and r["status"] == "error"}
+    with conn:
+        conn.execute("DELETE FROM observations")
+        if changed_topic and previous_topic:
+            conn.execute("UPDATE events SET topic=NULL,topic_region=NULL WHERE sent IS NULL AND topic=? AND topic_region=?",
+                         (previous_topic["topic_id"], previous_topic["region"]))
+        for item in observations:
+            row = dict(item)
+            identifier = row_id(row)
+            if identifier in seen:
+                raise ValueError(f"Duplicate observation from collectors: {row['service']}/{row['limit']} {row['scope']}")
+            seen.add(identifier)
+            policy = policy_for(row, cfg)
+            level, percent, remaining = classify(row, policy)
+            row.update(id=identifier, level=level, percent=percent, remaining=remaining, policy=policy,
+                       family=family(row), observed_at=now)
+            if row["status"] == "measured":
+                row["last_measured_at"] = row.get("sample_at") or now
+            elif identifier in previous:
+                row["last_measured_at"] = previous[identifier].get("last_measured_at")
+            conn.execute("INSERT INTO observations VALUES (?,?)", (identifier, json.dumps(row, allow_nan=False)))
+            if level == "Coverage":
+                continue
+            saved = conn.execute("SELECT level FROM levels WHERE id=?", (identifier,)).fetchone()
+            old = saved[0] if saved else None
+            breach = level in ("Warning", "Critical")
+            recovery = level == "Healthy" and old in ("Warning", "Critical")
+            if (level != old and (breach or recovery)) or (changed_topic and topic and breach):
+                title = level if breach else "Recovered"
+                ratio = f" ({percent:.1f}%)" if percent is not None else ""
+                body = (f"{title} | {row['service']} / {row['limit']}\n"
+                        f"Scope: {row['region']} / {row.get('scope_label') or row['scope']}\n"
+                        f"Tenancy: {row['tenancy']}\nCompartment: {row.get('compartment') or 'tenancy'}\n"
+                        f"Observed: {row['used']:g} of {row['maximum']:g}{ratio}; headroom {remaining:g}.\n"
+                        f"Source: {row['source']}\nAt: {now}\nObservation: {identifier}")
+                conn.execute("INSERT INTO events(id,happened,level,body,topic,topic_region) VALUES (?,?,?,?,?,?)",
+                             (identifier, now, title, body, topic.get("topic_id"), topic.get("region")))
+            conn.execute("INSERT OR REPLACE INTO levels VALUES (?,?)", (identifier, level))
+        if scope == meta(conn, "scope"):
+            for identifier in previous.keys() - seen:
+                old_row = previous[identifier]
+                loc = old_row.get("api_region") or old_row["region"]
+                if not ({(loc, old_row["service"]), (loc, "limits")} & gaps) or old_row["kind"] == "coverage":
+                    continue
+                old_row.update(status="stale", level="Coverage", eligible=False, used=None, maximum=None,
+                               percent=None, remaining=None, note="Regional lookup failed. See the last measurement time.")
+                conn.execute("INSERT INTO observations VALUES (?,?)", (identifier, json.dumps(old_row)))
+        conn.execute("DELETE FROM levels WHERE id NOT IN (SELECT id FROM observations)")
+        put_meta(conn, "scope", scope)
+        put_meta(conn, "topic", topic)
+        put_meta(conn, "principal", principal)
+        put_meta(conn, "scan", {"time": now, "regions": regions, "stale_after_hours": cfg["stale_after_hours"]})
+
+
+def publish_pending(conn, cfg, config, signer):
+    topic = cfg["notifications"]
+    if not topic:
+        return
+    import oci
+    auth_kwargs = {"signer": signer} if signer is not None else {}
+    client = oci.ons.NotificationDataPlaneClient(dict(config, region=topic["region"]), **auth_kwargs)
+    pending = conn.execute("SELECT seq,level,body FROM events WHERE topic=? AND topic_region=? AND sent IS NULL ORDER BY seq",
+                           (topic["topic_id"], topic["region"])).fetchall()
+    for seq, level, body in pending:
+        message = oci.ons.models.MessageDetails(title=f"OCI limits | {level}", body=f"{body}\nEvent: {seq}")
+        client.publish_message(topic["topic_id"], message)
+        with conn:
+            conn.execute("UPDATE events SET sent=? WHERE seq=?", (utc_now(), seq))
+
+
+def dashboard(conn, directory):
+    with (directory / "dashboard.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with conn:
+            conn.execute("BEGIN")
+            return render_snapshot(conn, directory)
+
+
+def render_snapshot(conn, directory):
+    scan = meta(conn, "scan")
+    if not scan:
+        raise ValueError("Run scan or demo to populate this state directory first")
+    rows = [json.loads(data) for data, in conn.execute("SELECT data FROM observations ORDER BY id")]
+    events = [dict(zip(("id", "time", "level", "body", "delivery"), r)) for r in conn.execute("""
+        SELECT id,happened,level,body,CASE WHEN sent IS NOT NULL THEN 'Published'
+        WHEN topic IS NOT NULL THEN 'Pending' ELSE 'Local' END FROM events ORDER BY seq DESC LIMIT 200""")]
+    requests = []
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='increase_drafts'").fetchone():
+        for ident, raw, state, remote in conn.execute("SELECT id,draft,state,remote_id FROM increase_drafts ORDER BY rowid DESC"):
+            draft = json.loads(raw)
+            scope = draft["scope"]
+            requests.append({"id": ident, "service": scope["service"], "limit": scope["limit"], "scope": scope["scope"],
+                             "region": scope["region"], "total": draft["total"], "state": state, "remote": remote})
+    payload = {"scan": scan, "principal": meta(conn, "principal"), "rows": rows, "events": events, "requests": requests}
+    document = (BASE / "pilot_dashboard.html").read_text(encoding="utf-8")
+    data = json.dumps(payload, allow_nan=False, separators=(",", ":")).replace("<", r"\u003c")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(document.replace("__SCAN_DATA__", data))
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+    destination = directory / "dashboard.html"
+    temp.replace(destination)
+    return destination
+
+
+def auth(args):
+    import oci
+    if args.instance_principal:
+        signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner()
+        return oci, {"tenancy": signer.tenancy_id, "region": signer.region}, signer
+    config = oci.config.from_file(str(Path(args.oci_config).expanduser()), args.profile)
+    return oci, config, None
+
+
+def resolve_regions(oci, config, signer, requested):
+    if requested != "all":
+        return list(dict.fromkeys(requested))
+    client = oci.identity.IdentityClient(config, signer=signer) if signer else oci.identity.IdentityClient(config)
+    subscriptions = oci.pagination.list_call_get_all_results(client.list_region_subscriptions, config["tenancy"]).data
+    ready = sorted({s.region_name for s in subscriptions if s.status == "READY"})
+    if not ready:
+        raise ValueError("No READY subscribed regions returned. Configure an explicit region list to scan a known scope.")
+    return ready
+
+
+def demo_rows():
+    values = [
+        ("database","exadata-storage-server-x11m-hc-count",7,8,"Example AD 1"),
+        ("compute","standard-e5-core-count",3860,4000,"Example AD 2"),
+        ("block-storage","total-storage-gb",145000,240000,"Example AD 1"),
+        ("email-delivery","max-emails-day",81000,100000,"us-ashburn-1"),
+        ("identity","policies-count",60,200,"tenancy"),
+        ("regions","subscribed-region-count",3,6,"tenancy"),
+        ("load-balancer","flexible-bandwidth-mbps",1300,5000,"us-ashburn-1"),
+        ("ocir","storage-gb",432,500,"us-ashburn-1"),
+        ("ocir","images-per-repository",3450,10000,"example-repository"),
+        ("database","exadata-database-server-x9m-count",None,6,"Example AD 2"),
+    ]
+    for service, limit, used, maximum, scope in values:
+        region = "GLOBAL" if scope == "tenancy" else "us-ashburn-1"
+        yield {"tenancy":"demo", "compartment":"demo", "service":service, "limit":limit,
+               "scope":scope, "region":region, "api_region":"us-ashburn-1", "kind":"inventory" if service=="ocir" else "service_limit",
+               "used":used, "maximum":maximum, "eligible":limit=="standard-e5-core-count",
+               "scope_type":"AD" if scope.startswith("Example AD") else "GLOBAL" if region=="GLOBAL" else "REGION",
+               "status":"measured" if used is not None else "unavailable",
+               "source":"Synthetic sample", "note":"Usage unavailable in this example." if used is None else "",
+               "availability_domain":scope if scope.startswith("Example AD") else None}
+
+
+def scan(args, conn, directory, cfg):
+    lock = (directory / "scan.lock").open("a")
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("A scan is already running in this state directory") from exc
+        if args.command == "demo":
+            principal = {"tenancy":"demo", "identity":"Synthetic example"}
+            sample_rule = {"service":"compute", "limit":"standard-e5-core-count",
+                           "draft":{"total":4500, "reason":"Synthetic example of a planned expansion"}}
+            cfg = {**cfg, "notifications":{}, "rules":[sample_rule, *cfg["rules"]]}
+            regions = ["us-ashburn-1"]
+            rows = list(demo_rows())
+        else:
+            import pilot_collect
+            import pilot_ocir
+            sdk, config, signer = auth(args)
+            identity = config.get("user")
+            if signer is not None:
+                cert = signer.leaf_certificate_retriever.get_certificate_as_certificate()
+                identity = cert.subject.rfc4514_string()
+            principal = {"tenancy":config["tenancy"], "identity":identity}
+            bind_scan(conn, principal)
+            discovery_error = None
+            try:
+                regions = resolve_regions(sdk, config, signer, cfg["regions"])
+            except Exception as exc:
+                if cfg["regions"] != "all":
+                    raise
+                regions = [config["region"]]
+                discovery_error = {"service":"identity", "limit":"region-discovery", "region":config["region"],
+                                   "scope":config["tenancy"], "tenancy":config["tenancy"], "kind":"coverage",
+                                   "eligible":False, "used":None, "maximum":None, "status":"error",
+                                   "source":"IAM.ListRegionSubscriptions",
+                                   "note":f"Region discovery failed ({type(exc).__name__}). Scanned the configured region only."}
+            rows = list(pilot_collect.collect_limits(config, signer, regions, cfg))
+            if discovery_error:
+                rows.append(discovery_error)
+            if cfg.get("ocir", {}).get("enabled", True) and (not cfg.get("services") or "ocir" in cfg["services"]):
+                rows.extend(pilot_ocir.collect_ocir(config, signer, regions, cfg))
+            if cfg.get("email", {}).get("enabled") and (not cfg.get("services") or {"email", "email-delivery"}.intersection(cfg["services"])):
+                from pilot_email import collect_email
+                rows.extend(collect_email(config, signer, regions, cfg, rows))
+        store_scan(conn, rows, cfg, principal, regions, utc_now())
+        prepare_configured_drafts(conn, cfg)
+        destination = dashboard(conn, directory)
+        print(f"{len(rows)} observations in {destination}", flush=True)
+        if args.command == "scan" and cfg["notifications"]:
+            publish_pending(conn, cfg, config, signer)
+            dashboard(conn, directory)
+        return 2 if any(r["status"] == "error" for r in rows) else 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", help="Private pilot JSON configuration")
+    parser.add_argument("--state-dir", type=Path, help="Private state directory, one per scanning identity")
+    parser.add_argument("--profile", default="DEFAULT", help="OCI API-key profile")
+    parser.add_argument("--oci-config", default="~/.oci/config")
+    parser.add_argument("--instance-principal", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("scan", help="Scan the configured regions and publish configured alerts")
+    sub.add_parser("demo", help="Generate an offline dashboard with synthetic observations")
+    sub.add_parser("dashboard", help="Regenerate the dashboard from the last committed scan")
+    import pilot_requests
+    pilot_requests.add_request_commands(sub)
+    args = parser.parse_args(argv)
+    directory = (args.state_dir or (DEFAULT_DIR / "demo" if args.command == "demo" else DEFAULT_DIR)).expanduser()
+    os.umask(0o077)
+    conn = database(directory)
+    try:
+        if args.command == "dashboard":
+            print(dashboard(conn, directory))
+            return 0
+        if getattr(args, "request_command", None):
+            if (meta(conn, "principal") or {}).get("tenancy") == "demo" and args.request_command != "draft":
+                raise ValueError("The synthetic workspace supports local drafts only. Select your live state directory for OCI request operations.")
+            result = pilot_requests.run_request_command(args, conn, lambda: auth(args))
+            if meta(conn, "scan"):
+                dashboard(conn, directory)
+            return result
+        return scan(args, conn, directory, settings(args.config))
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+        print(f"Pilot: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Pilot operation failed: {type(exc).__name__} ({getattr(exc, 'code', 'see configuration and access')})", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
