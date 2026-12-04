@@ -142,6 +142,7 @@ python3 get-limits-service-usage.py --settings-file limits-settings.conf
 
 - blank lines are ignored
 - lines starting with `#` are ignored
+- each service is scanned in the selected regions that advertise it
 
 Example:
 
@@ -194,7 +195,9 @@ These options are mutually exclusive:
 `--region all` means:
 
 - resolve all tenancy region subscriptions with status `READY`
-- run the same limits and usage collection in each of those regions
+- discover and scan the Limits service catalog separately in each selected region
+
+With multiple regions, `--list-services` prints a sorted list of distinct services across them. An explicit `--service` queries that service directly in each selected region. If regional catalog discovery fails, the script reports the affected region, returns a nonzero exit status, and still outputs the results from successful regions.
 
 ## Output
 

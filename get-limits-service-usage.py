@@ -1024,20 +1024,6 @@ def read_services_file(path_text):
     return services
 
 
-def resolve_target_services(args, available_services):
-    if args.service:
-        return [args.service]
-    if args.services_file:
-        configured_services = read_services_file(args.services_file)
-        unknown_services = [service for service in configured_services if service not in available_services]
-        if unknown_services:
-            raise RuntimeError(
-                "Unknown services in services file: " + ", ".join(sorted(unknown_services))
-            )
-        return configured_services
-    return available_services
-
-
 def limit_definitions_by_name(limits_client, tenancy_id, service_name):
     definitions = paged(
         limits_client.list_limit_definitions,
@@ -1189,12 +1175,14 @@ def write_csv_file(path, rows, include_region=False):
             writer.writerow(values)
 
 
-def write_output_files(output_path_text, rows_by_region):
-    region_names = list(rows_by_region.keys())
-    paths = csv_output_paths(output_path_text, region_names)
-    for region_name, path in paths.items():
-        write_csv_file(path, rows_by_region[region_name], include_region=False)
-    return paths
+def write_output_files(output_path_text, rows_by_region, region_names=None):
+    paths = csv_output_paths(output_path_text, region_names or list(rows_by_region))
+    written = {}
+    for region_name, rows in rows_by_region.items():
+        path = paths[region_name]
+        write_csv_file(path, rows, include_region=False)
+        written[region_name] = path
+    return written
 
 
 def main():
@@ -1226,26 +1214,40 @@ def main():
         print(str(exc), file=sys.stderr)
         return 1
 
-    base_config = dict(config)
-    base_config["region"] = regions[0]
-    limits_client = create_client(oci.limits.LimitsClient, base_config, signer)
+    regional_clients = {}
+    regional_services = {}
+    for region_name in regions:
+        region_config = dict(config, region=region_name)
+        try:
+            client = create_client(oci.limits.LimitsClient, region_config, signer)
+            regional_services[region_name] = service_names(client, tenancy_id, args.service)
+            regional_clients[region_name] = client
+        except Exception as exc:
+            print(f"Failed to discover OCI services in {region_name}: {exc}", file=sys.stderr)
 
-    try:
-        available_services = service_names(limits_client, tenancy_id, None)
-    except Exception as exc:
-        print(f"Failed to list OCI services: {exc}", file=sys.stderr)
+    if not regional_services:
         return 1
+    incomplete = len(regional_services) != len(regions)
+    available_services = set().union(*regional_services.values())
 
     if args.list_services:
-        for service_name in available_services:
+        for service_name in sorted(available_services):
             print(service_name)
-        return 0
+        return int(incomplete)
 
-    try:
-        services = resolve_target_services(args, available_services)
-    except Exception as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
+    if args.services_file:
+        try:
+            configured_services = read_services_file(args.services_file)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        unknown = sorted(set(configured_services) - available_services)
+        if unknown:
+            print("Services not found in the available regional catalogs: " + ", ".join(unknown), file=sys.stderr)
+            if not incomplete:
+                return 1
+        for region_name, catalog in regional_services.items():
+            regional_services[region_name] = [name for name in configured_services if name in catalog]
 
     show_region = len(regions) > 1
     if show_region:
@@ -1265,12 +1267,11 @@ def main():
 
     printed_rows = 0
     failed_services = []
-    rows_by_region = {region_name: [] for region_name in regions}
+    rows_by_region = {region_name: [] for region_name in regional_services}
 
-    for region_name in regions:
-        region_config = dict(base_config)
-        region_config["region"] = region_name
-        region_limits_client = create_client(oci.limits.LimitsClient, region_config, signer)
+    for region_name, services in regional_services.items():
+        region_config = dict(config, region=region_name)
+        region_limits_client = regional_clients[region_name]
         identity_client = create_client(oci.identity.IdentityClient, region_config, signer)
         compartment_ids = active_compartment_ids(identity_client, tenancy_id)
         manual_usage_cache = {}
@@ -1348,7 +1349,7 @@ def main():
 
     if args.csv_output:
         try:
-            output_paths = write_output_files(args.csv_output, rows_by_region)
+            output_paths = write_output_files(args.csv_output, rows_by_region, regions)
         except Exception as exc:
             print(f"Failed to write export file: {exc}", file=sys.stderr)
             return 1
@@ -1366,7 +1367,7 @@ def main():
             file=sys.stderr,
         )
 
-    return 0
+    return int(incomplete)
 
 
 if __name__ == "__main__":
