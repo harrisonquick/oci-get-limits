@@ -1,20 +1,16 @@
-# OCI Limits and Usage
+# OCI Limit Monitor
 
-List OCI service limits and show current usage where OCI exposes it or where usage can be calculated from service APIs.
+Track OCI service-limit usage in a local dashboard, get alerts at thresholds you choose, and prepare increase requests for human approval. It scans the Limits catalog in your subscribed, ready regions and shows coverage gaps where OCI or your permissions prevent a measurement.
 
-## Monitoring pilot
+## Run the dashboard
 
-Run `pilot.py` on macOS or Linux to generate a private HTML dashboard. It scans the Limits catalog in each selected region, reads Container Registry inventory, applies configurable thresholds, and records alert transitions in SQLite. The dashboard opens directly in a browser. It includes filters, measurement sources, scope, alert history, request status, and OCI CLI verification commands for native Limits rows.
-
-### Quick start
-
-Try the dashboard with synthetic data and Python 3.10 or newer:
+From the checkout on macOS or Linux with Python 3.10+, try the offline demo and open the `dashboard.html` path it prints.
 
 ```sh
 python3 pilot.py demo
 ```
 
-Open the `dashboard.html` path printed by the command. The demo uses a separate state directory and works offline. To scan an OCI tenancy with an existing API-key profile, run these commands from the checkout:
+To scan your tenancy, use the `DEFAULT` API-key profile in `~/.oci/config`. Install the SDK once, then repeat the last command to refresh the dashboard.
 
 ```sh
 python3 -m venv .venv
@@ -22,409 +18,29 @@ python3 -m venv .venv
 .venv/bin/python pilot.py --profile DEFAULT scan
 ```
 
-The default scan covers all services advertised in READY subscribed regions. If subscription discovery fails, the pilot scans the profile's region and records the gap. Add `--instance-principal` in place of `--profile DEFAULT` on an authorized OCI instance.
+On an OCI instance, use `--instance-principal` in place of `--profile DEFAULT`. Keep the dashboard and its SQLite database private. Use a separate `--state-dir DIR` for each scanning identity and access scope.
 
-Configuration is optional. Copy the example to a private file to customize the pilot:
+## Configure alerts
+
+The defaults warn at **80%** and turn critical at **90%**. Copy [pilot.example.json](pilot.example.json) to `pilot.local.json` to set rules per service, limit, or region. For example, `"warn_remaining": 16` on the E5 core limit warns when 16 or fewer cores remain.
 
 ```sh
-cp pilot.example.json pilot.local.json
 .venv/bin/python pilot.py --config pilot.local.json scan
 ```
 
-Global flags precede the command. `--state-dir DIR` overrides `~/.local/state/oci-limit-pilot`. Use one private state directory and notification audience per scanning identity and access scope. SQLite and the dashboard contain the results that identity could see. Protect copies of the dashboard as you would the scan itself. Regenerate the view from local state with `python3 pilot.py dashboard`.
+Each scan records alert transitions in **Alert history**. For ongoing delivery, use an OCI Notifications topic with a confirmed subscription. Set `notifications.topic_id` to its OCID and `notifications.region` to its region. Give the scanning identity permission to publish to it and schedule the scan with cron.
 
-### What the pilot measures
+For Container Registry (OCIR), the dashboard shows visible repositories, image counts, and storage. Percentage alerts need verified allowances. Set `ocir.complete_regional_inventory` to `true` only after confirming the identity can see all repositories in the region.
 
-| Family | Measurement and action |
-| --- | --- |
-| Exadata | Discover X9M and X11M database and storage server counts per AD, including high-capacity storage servers. Use remaining servers to flag a planned expansion. |
-| Compute, Block Volume and Database | Discover shape-specific E3/E5 cores and memory, AD-level combined block/boot volume GB, and Database definitions for rollout capacity. Use a scoped remaining-units rule for the next deployment. Out-of-host-capacity errors require capacity planning independently of the service ceiling. |
-| Identity and subscribed regions | Track tenancy policy object count and subscribed region count. Published values come from the tenancy. A policy count derived from inventory stays partial until the operator confirms full visibility with `"complete_policy_inventory": true`. An inventory-derived policy count can alert and goes to a human for request preparation. |
-| Flexible Load Balancer | Track the regional flexible bandwidth allowance in Mbps. A single load balancer's configured maximum is a separate operating constraint. |
-| Email Delivery | Read the regional rolling daily allowance and usage when available. For deployments with missing native usage, the optional accepted-message estimate below provides an early warning. |
-| Container Registry | Track repository count and layer storage GB per region and image count per visible repository. The registry adapter requires operator-confirmed ceilings for percentage alerts. |
-| Other visible Limits services | Include the discovered definitions and values. The watchlist highlights the pilot families and FastConnect cross-connect counts where available. Coverage rows explain unsupported usage, inaccessible services, and missing definitions. |
+## Request an increase
 
-The collector prefers fractional usage and keeps Oracle service limits separate from compartment quotas. A child-compartment count can be displayed even when its comparable local quota is unknown. After a root usage denial for a supported limit, it attempts visible child compartments. Set `"compartments": ["<compartment OCID>"]` if the operator knows the permitted scopes. Set `"regions": ["us-ashburn-1"]` and/or `"services": ["compute", "database", "ocir"]` for a smaller run. An optional `subscription_id` scopes the Limits operations. OCIR and Email metric coverage are identified separately where subscription-specific measurements are unavailable. [Limits permissions and scopes](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/overview.htm)
-
-### Thresholds and delivery
-
-Defaults are 80% warning and 90% critical. Rules match `service`, `limit`, `region`, `scope`, `compartment`, `subscription`, or `kind` using case-sensitive shell-style patterns. Matching rules apply in file order, with later fields overriding earlier ones. A threshold fires at or above its percentage **or** at or below its remaining count. `enabled: false` mutes a match. Zero usage against a zero ceiling is shown as no allocation. An unknown or partial measurement cannot trigger a usage alert.
-
-For example, these settings give an E5 deployment early warning when an AD has 32 or fewer cores remaining. A breach also prepares a local draft when the configured new total exceeds the current ceiling. Omit `draft` to choose the total later. Values here are examples to replace with your rollout requirements.
-
-```json
-{
-  "rules": [
-    {
-      "service": "compute", "limit": "standard-e5-core-count", "region": "us-ashburn-1",
-      "warn_remaining": 32, "critical_remaining": 8,
-      "draft": {"total": 512, "reason": "Headroom for the approved regional rollout"}
-    }
-  ],
-  "notifications": {"topic_id": "<existing topic OCID>", "region": "us-ashburn-1"}
-}
-```
-
-Alert history works locally on the first scan. To deliver alerts, add an existing OCI Notifications topic with a confirmed subscription for the intended recipients. The scanning identity needs permission to publish to that topic. A newly configured destination receives existing active breaches on the next scan. Further messages follow changes in severity and recovery. Failed deliveries remain queued for the same destination and retry on the next scan. Delivery is at least once; use the event number and observation ID to identify a duplicate after an interrupted publish. [OCI Notifications](https://docs.oracle.com/en-us/iaas/Content/Notification/Concepts/notificationoverview.htm)
-
-For unattended operation, schedule the same command on an existing host. Example hourly crontab entry, with paths adjusted for the installation:
-
-```cron
-7 * * * * /opt/oci-get-limits/.venv/bin/python /opt/oci-get-limits/pilot.py --instance-principal --config /etc/oci-limit-pilot.json scan
-```
-
-Overlapping scans are refused. Exit status 2 reports a completed scan with collector errors, 1 reports a failed command, and 0 reports completion. Inspect the coverage rows for unsupported or permission-limited usage even on a successful scan. `stale_after_hours` controls the dashboard's stale-snapshot banner.
-
-### OCIR and Email settings
-
-For OCIR, verify the limits with the tenancy owner. A configuration for a region with **confirmed example allowances** looks like:
-
-```json
-{
-  "ocir": {
-    "region_overrides": {
-      "us-ashburn-1": {
-        "repository_limit": 500, "storage_gb_limit": 500, "images_per_repository_limit": 100000,
-        "complete_regional_inventory": true
-      }
-    }
-  }
-}
-```
-
-Per-repository image counts can alert for an individually visible repository. Regional utilization requires root-subtree coverage and the explicit visibility assertion. The collector reconciles pagination, reads collection-level layer bytes once, and uses decimal GB. The defaults leave the allowances unset and mark regional coverage partial until verified. [OCIR capabilities and limits](https://docs.oracle.com/en-us/iaas/Content/Registry/Concepts/registryoverview.htm)
-
-To enable the optional Email estimate, add `"email": {"enabled": true, "complete_regional_visibility": true, "compartments": ["<sending compartment OCID>"]}` after confirming all regional senders are covered. The collector prefers the native daily ceiling. If it is absent, supply verified regional values via `email.daily_limits`, for example `{"us-ashburn-1": 100000}`. The estimate sums 24 complete hourly buckets of `oci_emaildelivery.EmailsAccepted`. Its window can end up to 65 minutes before the scan. Missing samples or incomplete permissions are visible as gaps. Accepted messages approximate sending activity because quota consumption also accounts for recipients and message size. The estimate can alert and is ineligible for automated request submission. [Email metric queries](https://docs.oracle.com/en-us/iaas/Content/Email/Reference/metrics-guide.htm)
-
-### Human approval for every increase
-
-Open an eligible, measured tenancy limit in the dashboard and copy the command under **Prepare for human review**. It includes the path to the scan's state directory and runs from any folder on the collector machine. Replace the example total and reason before running it. A configured rule can also prepare a draft automatically.
-
-For manual commands, use the collector's state directory for each step. Approval requires a user API-key profile authorized to request increases in the same tenancy.
+1. Open an eligible limit and copy **Prepare for human review**. Enter the **new total** and a business reason. The command saves a local draft and prints its ID. A threshold rule can also prepare a draft automatically.
+2. Use the same `--state-dir` shown in the copied command. An authorized user in the same commercial tenancy can review the draft with the command below. OCI receives the request only after the approver types `SUBMIT` followed by the draft ID.
 
 ```sh
-state_dir="$HOME/.local/state/oci-limit-pilot"  # Use the directory that contains your dashboard.html
-.venv/bin/python pilot.py --state-dir "$state_dir" draft OBSERVATION_ID --total 512 --reason "Approved expansion"
-.venv/bin/python pilot.py --state-dir "$state_dir" --profile APPROVER submit DRAFT_ID
-.venv/bin/python pilot.py --state-dir "$state_dir" --profile APPROVER request-status DRAFT_ID
+.venv/bin/python pilot.py --state-dir DIR --profile APPROVER submit DRAFT_ID
 ```
 
-The operator reviews the live usage, current ceiling, **new total**, region/AD, justification and service-specific answers, then types the exact confirmation for that draft at a terminal. The submitter rechecks eligibility and binding quotas and searches for visible pending requests before filing one item through OCI Limits Increase. The scan process only reads resources, records drafts, and publishes configured notifications. Give the approver separate permissions for the request operations. Government realms, unsupported questionnaires, estimates, and compartment quotas are routed for manual handling. [OCI increase workflow](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/create-request.htm) · [US Government and Defense Cloud](https://docs.oracle.com/en-us/iaas/Content/gov-cloud/servicelimitsusgov.htm)
+To check the outcome, replace `submit` with `request-status`.
 
-Use `request-status` after a timeout. It searches for the tagged remote request and records its OCID and status. When OCI reports success it can verify the effective ceiling. If a locally uncertain request remains unmatched, the original approver can use `--profile APPROVER recover DRAFT_ID`. Recovery requires an independent check that OCI did not accept the request, a written explanation, an explicit release confirmation, and at least 15 minutes since approval. Release does not file a request. Any later submission requires fresh approval. Duplicate detection covers local drafts and requests visible to the approver in the tenancy-root request compartment.
-
-### Access and verification
-
-The basic collector uses tenancy-level `inspect resource-availability` for service, definition and value discovery, and `read resource-availability` in the permitted compartments for usage. Region/compartment inventory, policy listing, OCIR repository reads, and optional Monitoring reads require their respective read permissions. Operators can start with their existing identity and inspect the resulting coverage before adding permissions. [Limits IAM](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/overview.htm) · [Container Registry IAM](https://docs.oracle.com/en-us/iaas/Content/Registry/Concepts/registrypolicyrepoaccess.htm)
-
-```sh
-.venv/bin/python -m unittest discover -s tests -v
-```
-
-## Original inventory and CSV script
-
-Main script:
-
-- `get-limits-service-usage.py`
-
-## Features
-
-- Lists OCI limits for one service, a configured set of services, or all services
-- Shows current `USED` values when available
-- Adds manual usage collection for selected services where the Limits API is incomplete
-- Supports service filtering through a plain-text config file
-- Can export results to CSV
-- Supports semantic scope labels such as `PER_VCN`, `PER_LB`, and `PER_POLICY`
-- Can show only limits with non-zero usage
-- Supports OCI config file authentication and instance principal authentication
-
-## Requirements
-
-- Python 3
-- OCI Python SDK
-- OCI config file, by default `~/.oci/config`
-- Or an OCI compute instance with instance principal enabled
-- OCI permissions to read limits and relevant service resources
-
-## IAM policy
-
-The exact least-privilege policy depends on which services you query.
-
-This script:
-
-- reads OCI Limits data at the tenancy level
-- lists compartments
-- lists and reads resources for selected services when manual usage calculation is needed
-
-A practical read-only policy for running the script across many services is:
-
-```text
-Allow group <group-name> to inspect compartments in tenancy
-Allow group <group-name> to read all-resources in tenancy
-```
-
-If you want stricter least privilege, grant `read` access only to the specific service families used by your `services.conf` file, plus the permissions needed to view limits and compartments.
-
-## Files
-
-- `get-limits-service-usage.py` - main script
-- `services.conf` - sample services file
-- `limits-settings.conf` - script settings file
-
-## Usage
-
-Run for all services:
-
-```bash
-python3 get-limits-service-usage.py
-```
-
-List all OCI services:
-
-```bash
-python3 get-limits-service-usage.py --list-services
-```
-
-Run for a single service:
-
-```bash
-python3 get-limits-service-usage.py --service compute
-```
-
-Run only for services in a file:
-
-```bash
-python3 get-limits-service-usage.py --services-file services.conf
-```
-
-Run only for limits with non-zero usage:
-
-```bash
-python3 get-limits-service-usage.py --only-with-usage
-```
-
-Write output to a file:
-
-```bash
-python3 get-limits-service-usage.py --csv limits.csv
-```
-
-Run in a specific region:
-
-```bash
-python3 get-limits-service-usage.py --region us-ashburn-1
-```
-
-Run in multiple regions:
-
-```bash
-python3 get-limits-service-usage.py --region us-ashburn-1,us-phoenix-1
-```
-
-Run in all subscribed tenancy regions:
-
-```bash
-python3 get-limits-service-usage.py --region all
-```
-
-Write multi-region output to separate CSV files:
-
-```bash
-python3 get-limits-service-usage.py --csv limits.csv --region us-ashburn-1,us-phoenix-1
-```
-
-Use a specific OCI profile:
-
-```bash
-python3 get-limits-service-usage.py --profile PROD
-```
-
-Run with instance principal authentication:
-
-```bash
-python3 get-limits-service-usage.py --instance-principal
-```
-
-Run with instance principal authentication in all subscribed regions:
-
-```bash
-python3 get-limits-service-usage.py --instance-principal --region all
-```
-
-Use a custom settings file:
-
-```bash
-python3 get-limits-service-usage.py --settings-file limits-settings.conf
-```
-
-## Services file format
-
-`--services-file` expects a plain-text file with one OCI service name per line.
-
-- blank lines are ignored
-- lines starting with `#` are ignored
-- each service is scanned in the selected regions that advertise it
-
-Example:
-
-```text
-# services.conf
-identity
-compute
-vcn
-load-balancer
-faas
-```
-
-## Settings file format
-
-`--settings-file` expects a simple `KEY = VALUE` file.
-
-Settings from this file are used only for limits whose values are not exposed directly through the OCI Limits API.
-
-## Flags
-
-Show all available flags and their descriptions:
-
-```bash
-python3 get-limits-service-usage.py --help
-```
-
-These options are mutually exclusive:
-
-- `--service`
-- `--services-file`
-- `--list-services`
-
-`--instance-principal` means:
-
-- authenticate with OCI instance principals instead of `~/.oci/config`
-- the script uses the instance principal tenancy and current instance region unless `--region` is provided
-- `--region all` resolves all subscribed tenancy regions with status `READY`
-
-`--only-with-usage` means:
-
-- show only rows where `USED > 0`
-
-`--csv` means:
-
-- single region: write one CSV file
-- multiple regions: write one CSV file per region
-- for multi-region runs, the script adds the region name to the filename
-- if the filename does not end with `.csv`, the script writes `.csv` files
-
-`--region all` means:
-
-- resolve all tenancy region subscriptions with status `READY`
-- discover and scan the Limits service catalog separately in each selected region
-
-With multiple regions, `--list-services` prints a sorted list of distinct services across them. An explicit `--service` queries that service directly in each selected region. If regional catalog discovery fails, the script reports the affected region, returns a nonzero exit status, and still outputs the results from successful regions.
-
-## Output
-
-Columns:
-
-- `SERVICE`
-- `LIMIT`
-- `SCOPE`
-- `MAX`
-- `USED`
-- `USED%`
-
-For some known limits, the script replaces OCI’s generic scope labels with semantic scopes such as:
-
-- `PER_VCN`
-- `PER_NSG`
-- `PER_LB`
-- `PER_SECRET`
-- `PER_POLICY`
-- `PER_CONTEXT`
-- `PER_FLEET`
-- `PER_JOB`
-- `PER_VOLUME_GROUP`
-- `PER_CERT_RESOURCE`
-- `PER_COMPARTMENT_HIERARCHY`
-
-## Supported manual collectors
-
-The script adds manual usage collection for selected services, including:
-
-- `identity`
-- `certificates`
-- `batch-computing`
-- `block-storage`
-- `vcn`
-- `fast-connect`
-- `dns`
-- `notifications`
-- `faas`
-- `load-balancer`
-- `secrets`
-- `resource-scheduler`
-- `regions`
-- `container-engine`
-
-## Identity note
-
-The script adds synthetic Identity rows:
-
-- `dynamic-groups-count`
-- `policy-statements-per-compartment-hierarchy`
-
-`dynamic-groups-count` is calculated by listing dynamic groups in the tenancy and comparing the result to the configured value of `IDENTITY_DYNAMIC_GROUPS_LIMIT`, which defaults to `300`.
-
-`policy-statements-per-compartment-hierarchy` is calculated as the maximum cumulative number of policy statements along any existing compartment path, using the configured value of `IDENTITY_POLICY_STATEMENTS_PER_HIERARCHY_LIMIT`, which defaults to `500`.
-
-## Limitations
-
-- OCI does not expose current usage for every limit
-- Some limits are rate, token, throughput, or session limits and cannot be derived safely from resource inventory
-- In those cases, `USED` is shown as `N/A`
-- The script prints raw numeric `MAX` values returned by OCI
-
-## Example
-
-```bash
-python3 get-limits-service-usage.py --only-with-usage --services-file services.conf -r us-ashburn-1
-```
-
-```text
-Region: us-ashburn-1
-SERVICE            LIMIT                                            SCOPE                                 MAX         USED    USED%
-------------------------------------------------------------------------------------------------------------------------------
-identity           free-domains-count                               GLOBAL                                 10            1    10.0%
-identity           policies-count                                   GLOBAL                                100           47    47.0%
-identity           policy-statements-per-compartment-hierarchy      PER_COMPARTMENT_HIERARCHY             500          220    44.0%
-identity           statements-count                                 PER_POLICY                             50           25    50.0%
-compartments       compartment-count                                REGION                              1,000            8     0.8%
-vcn                dhcp-option-count                                PER_VCN                               300            1     0.3%
-vcn                drg-count                                        REGION                                  5            2    40.0%
-vcn                flow-log-config-count                            GLOBAL                                100            1     1.0%
-vcn                internet-gateway-count                           PER_VCN                                 1            1   100.0%
-vcn                nat-gateway-count                                PER_VCN                                 1            1   100.0%
-vcn                networksecuritygroups-count                      PER_VCN                             1,000            1     0.1%
-vcn                reserved-public-ip-count                         REGION                                 50            2     4.0%
-vcn                route-table-count                                PER_VCN                               300            5     1.7%
-vcn                security-list-count                              PER_VCN                               300            6     2.0%
-vcn                securityrules-per-networksecuritygroup-count     PER_NSG                               120            2     1.7%
-vcn                subnet-count                                     PER_VCN                               300            5     1.7%
-vcn                vcn-count                                        REGION                                 50            7    14.0%
-load-balancer      backend-sets-per-lb-count                        PER_LB                                 16            1     6.2%
-load-balancer      lb-100mbps-count                                 REGION                                300            3     1.0%
-load-balancer      listeners-per-lb-count                           PER_LB                                 16            1     6.2%
-faas               application-count                                REGION                                 20            1     5.0%
-faas               function-count                                   REGION                                500            1     0.2%
-compute            custom-image-count                               REGION                                500           10     2.0%
-compute            dense-io-e4-core-count                           ZyrR:US-ASHBURN-AD-1                2,000            8     0.4%
-compute            dense-io-e4-memory-count                         ZyrR:US-ASHBURN-AD-1               32,000          128     0.4%
-compute            standard-e4-core-count                           ZyrR:US-ASHBURN-AD-1                2,000           19     0.9%
-compute            standard-e4-memory-count                         ZyrR:US-ASHBURN-AD-1               32,000          195     0.6%
-compute            standard-e5-core-count                           ZyrR:US-ASHBURN-AD-1                2,000           23     1.1%
-compute            standard-e5-core-count                           ZyrR:US-ASHBURN-AD-2                2,000            1     0.1%
-compute            standard-e5-core-count                           ZyrR:US-ASHBURN-AD-3                2,000            3     0.1%
-compute            standard-e5-memory-count                         ZyrR:US-ASHBURN-AD-1               24,000          316     1.3%
-compute            standard-e5-memory-count                         ZyrR:US-ASHBURN-AD-2               24,000           16     0.1%
-compute            standard-e5-memory-count                         ZyrR:US-ASHBURN-AD-3               24,000           44     0.2%
-compute            standard1-core-count-reservable                  ZyrR:US-ASHBURN-AD-1                2,000            1     0.1%
-```
+For the original inventory and CSV tool, run `.venv/bin/python get-limits-service-usage.py --help`.
