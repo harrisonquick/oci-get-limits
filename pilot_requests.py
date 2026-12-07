@@ -381,7 +381,8 @@ def run_request_command(args, conn, config_loader):
         if args.request_command == "draft":
             row = conn.execute("SELECT data FROM observations WHERE id=?", (args.observation_id,)).fetchone()
             if not row:
-                raise ValueError("Unknown observation ID. Use an ID from the current dashboard.")
+                raise ValueError("Unknown observation ID in this state directory. Use the draft command "
+                                 "from the latest dashboard, including its --state-dir option.")
             print(save_draft(conn, json.loads(row[0]), args.total, args.reason))
         else:
             _request(conn, args, config_loader(), input)

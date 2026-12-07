@@ -99,12 +99,15 @@ To enable the optional Email estimate, add `"email": {"enabled": true, "complete
 
 ### Human approval for every increase
 
-Open an eligible, measured tenancy limit in the dashboard to find its observation ID. Configure a rule to prepare a draft on breach or prepare one yourself. Run approval against the same private state directory as the collector. Use a user API-key profile authorized to request increases in the same tenancy:
+Open an eligible, measured tenancy limit in the dashboard and copy the command under **Prepare for human review**. It includes the path to the scan's state directory and runs from any folder on the collector machine. Replace the example total and reason before running it. A configured rule can also prepare a draft automatically.
+
+For manual commands, use the collector's state directory for each step. Approval requires a user API-key profile authorized to request increases in the same tenancy.
 
 ```sh
-.venv/bin/python pilot.py draft OBSERVATION_ID --total 512 --reason "Approved expansion"
-.venv/bin/python pilot.py --profile APPROVER submit DRAFT_ID
-.venv/bin/python pilot.py --profile APPROVER request-status DRAFT_ID
+state_dir="$HOME/.local/state/oci-limit-pilot"  # Use the directory that contains your dashboard.html
+.venv/bin/python pilot.py --state-dir "$state_dir" draft OBSERVATION_ID --total 512 --reason "Approved expansion"
+.venv/bin/python pilot.py --state-dir "$state_dir" --profile APPROVER submit DRAFT_ID
+.venv/bin/python pilot.py --state-dir "$state_dir" --profile APPROVER request-status DRAFT_ID
 ```
 
 The operator reviews the live usage, current ceiling, **new total**, region/AD, justification and service-specific answers, then types the exact confirmation for that draft at a terminal. The submitter rechecks eligibility and binding quotas and searches for visible pending requests before filing one item through OCI Limits Increase. The scan process only reads resources, records drafts, and publishes configured notifications. Give the approver separate permissions for the request operations. Government realms, unsupported questionnaires, estimates, and compartment quotas are routed for manual handling. [OCI increase workflow](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/create-request.htm) · [US Government and Defense Cloud](https://docs.oracle.com/en-us/iaas/Content/gov-cloud/servicelimitsusgov.htm)

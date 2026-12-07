@@ -1,8 +1,11 @@
 import argparse
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import re
+import shlex
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -86,6 +89,24 @@ class PilotTest(unittest.TestCase):
         report = pilot.dashboard(self.db, self.directory).read_text()
         self.assertNotIn("</script><img", report)
         self.assertIn(r"\u003c/script>", report)
+
+    def test_dashboard_draft_uses_its_own_state_directory(self):
+        state = self.directory / "operator's scan"
+        observation = dict(self.row, scope_type="AD", availability_domain=self.row["scope"])
+        with closing(pilot.database(state)) as conn:
+            pilot.store_scan(conn, [observation], self.cfg, self.principal, ["region-1"], pilot.utc_now())
+            html = pilot.dashboard(conn, state).read_text()
+            snapshot = re.search(r'<script type="application/json" id="snapshot">(.*?)</script>', html, re.S)
+            data = json.loads(snapshot.group(1))
+            observation_id = data["rows"][0]["id"]
+            prefix = shlex.split(data["draft_command"])
+            result = subprocess.run(
+                [*prefix, observation_id, "--total", "120", "--reason", "Planned expansion"],
+                cwd=self.directory, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            saved = conn.execute("SELECT id, state, remote_id FROM increase_drafts").fetchall()
+            self.assertEqual(saved, [(result.stdout.strip(), "draft", None)])
 
     def test_offline_cli_demo_repeatable(self):
         with redirect_stdout(StringIO()):

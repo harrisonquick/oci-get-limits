@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import sys
 import tempfile
@@ -317,6 +318,10 @@ def render_snapshot(conn, directory):
             requests.append({"id": ident, "service": scope["service"], "limit": scope["limit"], "scope": scope["scope"],
                              "region": scope["region"], "total": draft["total"], "state": state, "remote": remote})
     payload = {"scan": scan, "principal": meta(conn, "principal"), "rows": rows, "events": events, "requests": requests}
+    if payload["principal"]["tenancy"] != "demo":
+        payload["draft_command"] = shlex.join([
+            sys.executable, str(BASE / "pilot.py"), "--state-dir", str(directory.resolve()), "draft",
+        ])
     document = (BASE / "pilot_dashboard.html").read_text(encoding="utf-8")
     data = json.dumps(payload, allow_nan=False, separators=(",", ":")).replace("<", r"\u003c")
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:

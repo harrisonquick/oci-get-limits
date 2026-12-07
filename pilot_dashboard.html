@@ -805,7 +805,7 @@
         command('Verify with your OCI CLI profile', args.join(' '));
       }
       if (r.kind === 'service_limit' && r.eligible === true && r.status === 'measured' && data.principal
-        .tenancy !== 'demo') command('Prepare for human review', 'python pilot.py draft ' + r.id +
+        .tenancy !== 'demo') command('Prepare for human review', data.draft_command + ' ' + shellQuote(r.id) +
         ' --total NEW_TOTAL --reason "BUSINESS REASON"');
       get('detail').showModal();
     }
