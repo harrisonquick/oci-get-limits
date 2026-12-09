@@ -43,4 +43,12 @@ For Container Registry (OCIR), the dashboard shows visible repositories, image c
 
 To check the outcome, replace `submit` with `request-status`.
 
-For the original inventory and CSV tool, run `.venv/bin/python get-limits-service-usage.py --help`.
+## Inventory and CSV
+
+The inventory CLI also reports Queue and Streaming usage. For Queue, Streaming, Notifications, and Streaming with Apache Kafka, you can override functional limits in [limits-settings.conf](limits-settings.conf). Overrides affect the report only. The `FUNCTIONAL` column identifies these rows.
+
+```sh
+.venv/bin/python get-limits-service-usage.py --service queue --settings-file limits-settings.conf --csv limits.csv
+```
+
+For the full CLI reference, run `.venv/bin/python get-limits-service-usage.py --help`.
