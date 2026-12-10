@@ -607,7 +607,7 @@
             id="region"></select></label><label>State<select
             id="state"></select></label><label>Watchlist<select id="watch">
             <option value="">All limits</option>
-            <option value="pilot">Pilot families</option>
+            <option value="pilot">Watched limit families</option>
           </select></label></div>
       <div class="scroll">
         <table>
@@ -694,6 +694,13 @@
     const num = x => typeof x === 'number' ? x.toLocaleString(undefined, {
       maximumFractionDigits: 3
     }) : '—';
+    function quantity(value, unit, prefix = '') {
+      if (Math.abs(value) === 1 && ['seconds', 'minutes', 'hours', 'days'].includes(unit)) unit = unit.slice(0, -1);
+      return typeof value === 'number' ? prefix + num(value) + (unit ? ' ' + unit : '') : '—';
+    }
+    const usedText = r => quantity(r.used, r.unit, r.lower_bound ? '≥ ' : '');
+    const ceilingText = r => r.maximum_display || quantity(r.maximum, r.unit);
+    const remainingText = r => quantity(r.remaining, r.unit, r.lower_bound ? '≤ ' : '');
     const date = x => new Date(x).toLocaleString();
     const rank = ['Critical', 'Warning', 'Coverage', 'Healthy', 'No allocation', 'Muted'];
     const rows = data.rows.sort((a, b) => rank.indexOf(a.level) - rank.indexOf(b.level) || (b.percent ?? -1) -
@@ -707,7 +714,7 @@
 
     function freshness() {
       const hours = (Date.now() - Date.parse(data.scan.time)) / 3600000;
-      get('freshness').hidden = hours < data.scan.stale_after_hours;
+      get('freshness').hidden = data.principal.tenancy === 'demo' || hours < data.scan.stale_after_hours;
       get('freshness').textContent = 'Snapshot is stale. Last scan completed ' + date(data.scan.time) + '.';
     }
     freshness();
@@ -776,13 +783,14 @@
       for (const [label, value] of [
           ['State', r.level + ' · ' + r.status],
           ['Region', r.region],
-          ['Scope', r.scope],
+          ['Scope', r.scope_label || r.scope],
           ['Compartment', r.compartment],
           ['Subscription', r.subscription],
           ['Measured by', r.source],
-          ['Used', num(r.used)],
-          ['Ceiling', num(r.maximum)],
-          ['Headroom', num(r.remaining)],
+          ['Used', usedText(r)],
+          ['Ceiling', ceilingText(r)],
+          ['Ceiling source', r.maximum_source],
+          ['Headroom', remainingText(r)],
           ['Notes', r.note],
           ['Observation ID', r.id]
         ]) fact(label, value);
@@ -824,7 +832,7 @@
         reg = get('region').value,
         state = get('state').value,
         watch = get('watch').value;
-      const matches = rows.filter(r => (!q || [r.service, r.limit, r.region, r.scope, r.scope_label, r.family,
+      const matches = rows.filter(r => (!q || [r.service, r.limit, r.region, r.scope, r.scope_label, r.family, r.kind, r.source,
         r.id
       ].filter(Boolean).join(' ').toLowerCase().includes(q)) && (!service || service === r.service) && (!
         reg || reg === r.region) && (!state || state === r.level) && (!watch || r.family));
@@ -837,19 +845,19 @@
           name = el('td'),
           scope = el('td'),
           usage = el('td'),
-          remaining = el('td', num(r.remaining), 'number');
+          remaining = el('td', remainingText(r), 'number');
         status.append(el('span', r.level, 'status ' + r.level));
         const b = el('button', r.limit, 'name link');
         b.onclick = () => detail(r);
-        name.append(b, el('small', r.service));
+        name.append(b, el('small', r.service + (r.kind === 'functional_limit' ? ' · Functional limit' : '')));
         scope.append(el('span', r.region), el('small', r.scope_label || r.scope));
-        usage.append(el('span', num(r.used) + ' / ' + num(r.maximum), 'number'));
+        usage.append(el('span', usedText(r) + ' / ' + ceilingText(r), 'number'));
         if (r.percent != null) {
           const m = el('div', undefined, 'meter'),
             i = el('i', undefined, r.level);
           i.style.width = Math.min(100, Math.max(0, r.percent)) + '%';
           m.append(i);
-          usage.append(m, el('small', num(r.percent) + '%'));
+          usage.append(m, el('small', (r.lower_bound ? '≥ ' : '') + num(r.percent) + '%'));
         }
         tr.append(status, name, scope, usage, remaining);
         body.append(tr);

@@ -13,6 +13,7 @@ import csv
 import re
 import sys
 from collections import defaultdict
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -258,10 +259,27 @@ def paged(callable_obj, *args, **kwargs):
     return oci.pagination.list_call_get_all_results(callable_obj, *args, **kwargs).data
 
 
+_manual_read_errors = ContextVar("manual_read_errors", default=None)
+
+
+def _record_read_failure(operation, exc):
+    errors = _manual_read_errors.get()
+    if errors is not None:
+        name = getattr(operation, "__name__", type(operation).__name__)
+        status = getattr(exc, "status", None)
+        code = getattr(exc, "code", None) or type(exc).__name__
+        # SDK exception strings can contain request URLs, resource IDs and bodies.
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", code):
+            code = type(exc).__name__
+        detail = f"{status} {code}" if isinstance(status, int) else code
+        errors.add(f"{name} ({detail})")
+
+
 def safe_paged(callable_obj, *args, **kwargs):
     try:
         return paged(callable_obj, *args, **kwargs)
-    except Exception:
+    except Exception as exc:
+        _record_read_failure(callable_obj, exc)
         return []
 
 
@@ -306,12 +324,20 @@ def load_auth(args):
 def paged_response_items(callable_obj, *args, **kwargs):
     items = []
     page = None
+    seen_pages = set()
     while True:
         response = callable_obj(*args, page=page, **kwargs) if page else callable_obj(*args, **kwargs)
-        items.extend(getattr(response.data, "items", []) or [])
+        page_items = response.data if isinstance(response.data, list) else getattr(response.data, "items", None)
+        if page_items is None:
+            _record_read_failure(callable_obj, ValueError("Missing items in OCI list response"))
+        else:
+            items.extend(page_items)
         page = response.headers.get("opc-next-page")
         if not page:
             return items
+        if page in seen_pages:
+            raise ValueError("OCI list response repeated a pagination token.")
+        seen_pages.add(page)
 
 
 def functional_unit_type(unit):
@@ -520,7 +546,8 @@ def get_identity_manual_usage(identity_client, tenancy_id, compartment_ids):
     for compartment_id in compartment_ids:
         try:
             policies = paged(identity_client.list_policies, compartment_id)
-        except Exception:
+        except Exception as exc:
+            _record_read_failure(identity_client.list_policies, exc)
             continue
         policy_count += len(policies)
         direct_statement_count = sum(len(policy.statements or []) for policy in policies)
@@ -878,7 +905,8 @@ def get_dns_manual_usage(config, compartment_ids, signer=None):
             kwargs["view_id"] = zone.view_id
         try:
             records = paged_response_items(client.get_zone_records, zone_id, **kwargs)
-        except Exception:
+        except Exception as exc:
+            _record_read_failure(client.get_zone_records, exc)
             continue
         records_visible = True
         records_count += len(records)
@@ -929,7 +957,8 @@ def get_faas_manual_usage(config, compartment_ids, signer=None):
             continue
         try:
             function = client.get_function(function_id).data
-        except Exception:
+        except Exception as exc:
+            _record_read_failure(client.get_function, exc)
             function = function_summary
         config_obj = getattr(function, "provisioned_concurrency_config", None)
         count = getattr(config_obj, "count", None)
@@ -961,7 +990,8 @@ def get_load_balancer_manual_usage(config, compartment_ids, signer=None):
     for summary in load_balancer_summaries:
         try:
             load_balancer = client.get_load_balancer(summary.id).data
-        except Exception:
+        except Exception as exc:
+            _record_read_failure(client.get_load_balancer, exc)
             continue
         backend_sets_per_lb.append(len(getattr(load_balancer, "backend_sets", {}) or {}))
         hostnames_per_lb.append(len(getattr(load_balancer, "hostnames", {}) or {}))
@@ -1076,7 +1106,9 @@ def get_container_engine_manual_usage(config, compartment_ids, signer=None):
 def read_usage_data(operation, *args, **kwargs):
     try:
         return operation(*args, **kwargs)
-    except (oci.exceptions.ServiceError, oci.exceptions.BaseRequestException):
+    except (oci.exceptions.ServiceError, oci.exceptions.BaseRequestException) as exc:
+        method = args[0] if args and callable(args[0]) else operation
+        _record_read_failure(method, exc)
         return None
 
 
@@ -1210,43 +1242,62 @@ def get_streaming_manual_usage(config, compartment_ids, signer=None):
     return usage
 
 
+REGIONAL_USAGE_COLLECTORS = {
+    "batch-computing": get_batch_manual_usage,
+    "block-storage": get_block_storage_manual_usage,
+    "certificates": get_certificates_manual_usage,
+    "container-engine": get_container_engine_manual_usage,
+    "dns": get_dns_manual_usage,
+    "faas": get_faas_manual_usage,
+    "fast-connect": get_fast_connect_manual_usage,
+    "load-balancer": get_load_balancer_manual_usage,
+    "notifications": get_notifications_manual_usage,
+    "queue": get_queue_manual_usage,
+    "resource-scheduler": get_resource_scheduler_manual_usage,
+    "secrets": get_secrets_manual_usage,
+    "streaming": get_streaming_manual_usage,
+}
+MANUAL_SERVICES = frozenset(REGIONAL_USAGE_COLLECTORS) | {"identity", "regions", "vcn"}
+
+
 def manual_usage_by_service(config, identity_client, tenancy_id, compartment_ids, service_name, signer=None):
     normalized = service_name.lower()
-    if normalized == "queue":
-        return get_queue_manual_usage(config, compartment_ids, signer) if compartment_ids else {}
-    if normalized == "streaming":
-        return get_streaming_manual_usage(config, compartment_ids, signer) if compartment_ids else {}
     if normalized == "identity":
         return get_identity_manual_usage(identity_client, tenancy_id, compartment_ids)
-    if normalized == "certificates":
-        return get_certificates_manual_usage(config, compartment_ids, signer)
-    if normalized == "batch-computing":
-        return get_batch_manual_usage(config, compartment_ids, signer)
-    if normalized == "block-storage":
-        return get_block_storage_manual_usage(config, compartment_ids, signer)
+    if normalized == "regions":
+        return get_regions_manual_usage(identity_client, tenancy_id)
     if normalized == "vcn":
         usage = get_vcn_manual_usage(config, compartment_ids, signer)
         usage.update(get_vcn_logging_usage(config, compartment_ids, signer))
         return usage
-    if normalized == "fast-connect":
-        return get_fast_connect_manual_usage(config, compartment_ids, signer)
-    if normalized == "dns":
-        return get_dns_manual_usage(config, compartment_ids, signer)
-    if normalized == "notifications":
-        return get_notifications_manual_usage(config, compartment_ids, signer)
-    if normalized == "faas":
-        return get_faas_manual_usage(config, compartment_ids, signer)
-    if normalized == "load-balancer":
-        return get_load_balancer_manual_usage(config, compartment_ids, signer)
-    if normalized == "secrets":
-        return get_secrets_manual_usage(config, compartment_ids, signer)
-    if normalized == "resource-scheduler":
-        return get_resource_scheduler_manual_usage(config, compartment_ids, signer)
-    if normalized == "regions":
-        return get_regions_manual_usage(identity_client, tenancy_id)
-    if normalized == "container-engine":
-        return get_container_engine_manual_usage(config, compartment_ids, signer)
-    return {}
+    if normalized in ("queue", "streaming") and not compartment_ids:
+        return {}
+    read = REGIONAL_USAGE_COLLECTORS.get(normalized)
+    return read(config, compartment_ids, signer) if read else {}
+
+
+def collect_manual(config, identity_client, tenancy_id, compartment_ids, service_name, signer=None):
+    """Return the manual inventory and any failed reads within this service scan.
+
+    The inventory CLI retains its original fallback behavior. Dashboard callers
+    must check the error tuple before treating any reported number as complete.
+    Successful calls alone do not prove the caller can see the entire tenancy.
+    """
+    if not compartment_ids:
+        return {}, ("No compartment was selected for inventory.",)
+    errors = set()
+    token = _manual_read_errors.set(errors)
+    try:
+        usage = manual_usage_by_service(config, identity_client, tenancy_id, compartment_ids, service_name, signer)
+    except Exception as exc:
+        _record_read_failure(manual_usage_by_service, exc)
+        usage = {}
+    finally:
+        _manual_read_errors.reset(token)
+    if errors:
+        # A denied or incomplete read can look identical to an empty resource list.
+        usage = {name: None if count == 0 else count for name, count in usage.items()}
+    return usage, tuple(sorted(errors))
 
 
 def fetch_usage(

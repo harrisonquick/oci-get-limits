@@ -1,16 +1,16 @@
 # OCI Limit Monitor
 
-Track OCI service-limit usage in a local dashboard, get alerts at thresholds you choose, and prepare increase requests for human approval. It scans the Limits catalog in your subscribed, ready regions and shows coverage gaps where OCI or your permissions prevent a measurement.
+Monitor service limits in a private dashboard, alert on thresholds, and prepare increase requests for human approval. The monitor combines the OCI Limits API with Michael Prestin’s service inventory collectors.
 
 ## Run the dashboard
 
-From the checkout on macOS or Linux with Python 3.10+, try the offline demo and open the `dashboard.html` path it prints.
+On macOS or Linux with Python 3.10+, run the offline demo and open the printed dashboard path. The `pilot.py` filename is historical. Only the `demo` command generates synthetic observations.
 
 ```sh
 python3 pilot.py demo
 ```
 
-For a first live dashboard, use the `DEFAULT` API-key profile in `~/.oci/config`. Install the SDK once, then run a quick scan of VCN and Container Registry in the profile’s region.
+For a live scan of VCN and Container Registry in your profile’s region, install the SDK and use your `DEFAULT` API-key profile from `~/.oci/config`.
 
 ```sh
 python3 -m venv .venv
@@ -18,39 +18,35 @@ python3 -m venv .venv
 .venv/bin/python pilot.py --profile DEFAULT scan --quick
 ```
 
-Each scan runs once and prints the dashboard path when it finishes. Progress appears in the terminal during collection. Omit `--quick` for the full catalog across ready subscribed regions. Quick scans use a separate state directory by default.
+Omit `--quick` to scan all ready subscribed regions. The terminal shows progress, then prints the dashboard path. Quick scans have separate state by default. Use `--state-dir DIR` per identity and scope. Keep the dashboard and SQLite database private. Instance principals can use `--instance-principal`.
 
-On an OCI instance, use `--instance-principal` in place of `--profile DEFAULT`. Keep the dashboard and its SQLite database private. Use a separate `--state-dir DIR` for each scanning identity and access scope.
+The scanner visits one region at a time with up to **four concurrent availability reads**. Use `scan --workers 2` to reduce load or `scan --workers 1` for serial reads. You can also set `"workers": 2` in your JSON. An HTTP 429 pauses availability reads, triggers exponential backoff with jitter, and reduces concurrency to one for that region. The scanner respects `Retry-After`. Three attempts per read are allowed. Persistent throttling or a requested wait over 60 seconds suspends the region’s remaining native Limits calls and leaves coverage gaps. [OCI request throttling](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/usingapi.htm#RequestThrottling)
 
 ## Configure alerts
 
-The defaults warn at **80%** and turn critical at **90%**. Copy [pilot.example.json](pilot.example.json) to `pilot.local.json` to set rules per service, limit, or region. For example, `"warn_remaining": 16` on the E5 core limit warns when 16 or fewer cores remain.
+Warnings start at **80%** and critical alerts at **90%**. Copy [pilot.example.json](pilot.example.json) to `pilot.local.json` to override thresholds by service, limit or region. For example, `"warn_remaining": 16` alerts when 16 or fewer E5 cores remain.
 
 ```sh
 .venv/bin/python pilot.py --config pilot.local.json scan
 ```
 
-Each scan records alert transitions in **Alert history**. For ongoing delivery, use an OCI Notifications topic with a confirmed subscription. Set `notifications.topic_id` to its OCID and `notifications.region` to its region. Give the scanning identity permission to publish to it and schedule the scan with cron.
+Each scan records threshold transitions in **Alert history**. For recurring delivery, schedule the scan with cron. Set `notifications.topic_id` and `notifications.region` for an OCI Notifications topic with a confirmed subscription and give the scanning identity permission to publish.
 
-For Container Registry (OCIR), the dashboard shows visible repositories, image counts, and storage. Percentage alerts need verified allowances. Set `ocir.complete_regional_inventory` to `true` only after confirming the identity can see all repositories in the region.
+Visible inventory can prove that a threshold has been crossed. For example, a visible stream with six days of retention uses at least 85.7% of a seven-day ceiling. Below-threshold partial readings and unknown usage appear under **Coverage gaps**. Enable `complete_inventory` only with verified full regional inventory visibility. OCIR has a separate `ocir.complete_regional_inventory` setting and needs verified allowances for percentage alerts.
 
 ## Request an increase
 
-1. Open an eligible limit and copy **Prepare for human review**. Enter the **new total** and a business reason. The command saves a local draft and prints its ID. A threshold rule can also prepare a draft automatically.
-2. Use the same `--state-dir` shown in the copied command. An authorized user in the same commercial tenancy can review the draft with the command below. OCI receives the request only after the approver types `SUBMIT` followed by the draft ID.
+1. Open a measured, eligible OCI limit and copy **Prepare for human review**. Enter the new total and business reason to create a local draft. Threshold rules can also prepare drafts.
+2. An authorized approver in the same commercial tenancy runs the command below with the draft’s state directory, reviews the details, and types `SUBMIT` followed by the draft ID. Use `request-status` to check the outcome.
 
 ```sh
 .venv/bin/python pilot.py --state-dir DIR --profile APPROVER submit DRAFT_ID
 ```
 
-To check the outcome, replace `submit` with `request-status`.
+## Functional limits and CSV
 
-## Inventory and CSV
-
-The inventory CLI also reports Queue and Streaming usage. For Queue, Streaming, Notifications, and Streaming with Apache Kafka, you can override functional limits in [limits-settings.conf](limits-settings.conf). Overrides affect the report only. The `FUNCTIONAL` column identifies these rows.
+Queue, Streaming, Notifications and Streaming with Apache Kafka have functional ceilings in [limits-settings.conf](limits-settings.conf). To override a dashboard comparison, copy that file and set `inventory_settings_file` to its path relative to your JSON. Use the same file with the inventory CLI.
 
 ```sh
 .venv/bin/python get-limits-service-usage.py --service queue --settings-file limits-settings.conf --csv limits.csv
 ```
-
-For the full CLI reference, run `.venv/bin/python get-limits-service-usage.py --help`.

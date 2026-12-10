@@ -48,6 +48,21 @@ class CollectorTest(unittest.TestCase):
     def scan(self, regions=("east",), **options):
         return pilot.collect_limits(self.config, self.signer, regions, options)
 
+    def test_large_service_reports_position_and_updates_heartbeat_without_flooding_output(self):
+        names = ["first-limit", "private/path"] + [f"core-count-{i}" for i in range(19)]
+        self.catalog("east", "compute", [definition(name, supported=False) for name in names],
+                     [value(name, 100) for name in names])
+        progress = Mock()
+        with patch.object(pilot.time, "monotonic", side_effect=[0, *range(21)]):
+            pilot.collect_limits(self.config, self.signer, ["east"], {"services": ["compute"]}, progress)
+        printed = [call.args[0] for call in progress.call_args_list]
+        details = [call.args[0] for call in progress.detail.call_args_list]
+        self.assertEqual([line.split(" — ")[-1] for line in printed if " — limit " in line],
+                         ["limit 1/21 (first-limit)", "limit 16/21 (core-count-13)"])
+        self.assertTrue(details[-1].endswith("limit 21/21 (core-count-18)"))
+        self.assertTrue(any("limit 2/21 (" in line for line in details))
+        self.assertFalse(any("private/path" in line for line in printed + details))
+
     def test_subscription_ad_quota_and_fractional_usage(self):
         c = self.catalog("east", "compute", [definition("cores", "AD")], [value("cores", 20, "AD", "a1")])
         c.get_resource_availability.side_effect = [
@@ -77,6 +92,28 @@ class CollectorTest(unittest.TestCase):
         rows = self.scan(("east", "west"), services=["other"], compartments=["tenant"])
         self.assertEqual({(r["limit"], r["region"], r["api_region"], r["scope"], r["used"]) for r in rows},
                          {("shared", "GLOBAL", "west", "tenant", 4), ("regional", "west", "west", "west", 4)})
+
+    def test_same_global_limit_keeps_the_strongest_usable_inventory_bound(self):
+        import pilot as app
+        import pilot_inventory
+
+        name = "dynamic-groups-count"
+        self.identity.list_compartments.return_value = []
+        for region in ("east", "west"):
+            client = self.catalog(region, "identity", [definition(name, "GLOBAL")], [value(name, 10, "GLOBAL")])
+            client.get_resource_availability.return_value = availability(None)
+
+        cases = [({}, ("list_dynamic_groups 403",)), ({name: None}, ("list_dynamic_groups 403",)),
+                 ({name: 2}, ()), ({name: 8}, ())]
+        for first in cases:
+            with self.subTest(first=first), patch.object(pilot_inventory, "collect_manual",
+                                                         side_effect=[first, ({name: 7}, ())]):
+                rows = self.scan(("east", "west"), services=["identity"], inventory_settings={})
+                self.assertEqual(len(rows), len({app.row_id(row) for row in rows}))
+                best, = [row for row in rows if row["limit"] == name]
+                self.assertTrue(best["tracks_service_limit"])
+                self.assertTrue(best["lower_bound"])
+                self.assertEqual(best["used"], max(first[0].get(name) or 0, 7))
 
     def test_denials_definition_only_and_missing_watch_values(self):
         c = self.catalog("east", "database",

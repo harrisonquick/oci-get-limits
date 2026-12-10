@@ -114,7 +114,7 @@ class PilotTest(unittest.TestCase):
             for action in ("demo", "demo", "dashboard"):
                 self.assertEqual(pilot.main(["--state-dir", str(self.directory), action]), 0)
         self.assertTrue((self.directory / "dashboard.html").is_file())
-        self.assertEqual(len(self.events()), 4)
+        self.assertEqual(len(self.events()), 5)
 
     def test_quick_uses_only_selected_services_and_first_region(self):
         config = {"region": "profile-region", "tenancy": "root"}
@@ -142,14 +142,19 @@ class PilotTest(unittest.TestCase):
              patch.object(pilot_collect, "collect_limits", return_value=[]) as limits, \
              patch.object(pilot_ocir, "collect_ocir", return_value=[]) as ocir, \
              redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-            for flags, output in (([], self.directory / "quick"),
-                                  (["--state-dir", str(self.directory / "custom")], self.directory / "custom")):
-                self.assertEqual(pilot.main([*flags, "scan", "--quick"]), 0)
+            path = self.directory / "options.json"
+            path.write_text('{"workers": 2}')
+            for flags, after, output, workers in (([], [], self.directory / "quick", 4),
+                    (["--config", str(path)], [], self.directory / "quick", 2),
+                    (["--config", str(path), "--state-dir", str(self.directory / "custom")],
+                     ["--workers", "1"], self.directory / "custom", 1)):
+                self.assertEqual(pilot.main([*flags, "scan", "--quick", *after]), 0)
                 self.assertTrue((output / "dashboard.html").is_file())
                 for collector in (limits, ocir):
                     _, _, regions, cfg = collector.call_args.args[:4]
                     self.assertEqual(regions, ["profile-region"])
                     self.assertEqual(cfg["services"], ["vcn", "ocir"])
+                    self.assertEqual(cfg["workers"], workers)
                     self.assertEqual(cfg["compartments"], ["root"])
             discovery.assert_not_called()
             self.assertFalse((self.directory / "dashboard.html").exists())
@@ -206,7 +211,8 @@ class PilotTest(unittest.TestCase):
     def test_settings_reject_ambiguous_options(self):
         path = self.directory / "config.json"
         for invalid in ({"rules":[{"typo":1}]}, {"regions":[]}, {"notifications":{"topic_id":"topic"}},
-                        {"ocir":{"complete_region_inventory":True}}, {"thresholds":{"warn_percent":95}}):
+                        {"ocir":{"complete_region_inventory":True}}, {"thresholds":{"warn_percent":95}},
+                        {"workers": 0}, {"workers": 9}, {"workers": True}, {"workers": 1.5}, {"workers": "2"}):
             path.write_text(json.dumps(invalid))
             with self.assertRaises(ValueError):
                 pilot.settings(path)

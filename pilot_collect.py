@@ -3,9 +3,11 @@
 from collections import deque
 from fnmatch import fnmatchcase
 from functools import lru_cache
-import re
+import math
+import time
 
 import oci
+from pilot_parallel import NativeReader, prefetch, public_name as _progress_name
 
 
 # These patterns surface coverage gaps. Only OCI supplies ceilings and eligibility.
@@ -22,6 +24,16 @@ WATCH = {
     "load-balancer": ("*flexible*bandwidth*",),
 }
 TENANCY_INVENTORIES = {("regions", "subscribed-region-count"), ("identity", "policies-count")}
+STATUS_RANK = {"error": 0, "unavailable": 1, "partial": 2, "measured": 3}
+
+
+def _quality(row):
+    """Prefer authoritative measurements, then the strongest verified bound among equal-status rows."""
+    used = row.get("used")
+    numeric = type(used) in (int, float) and math.isfinite(used) and used >= 0
+    bounded = row.get("lower_bound") is True and numeric
+    authoritative = row["status"] == "measured" and row["source"] == "Limits.GetResourceAvailability"
+    return STATUS_RANK[row["status"]], authoritative, bounded, numeric, used if bounded else 0
 
 
 def _names(value):
@@ -68,7 +80,7 @@ def _inventory(config, signer, row):
     return len(policy_ids), "IAM.ListCompartments + IAM.ListPolicies", ""
 
 
-def _observe(client, config, signer, row, definition):
+def _observe(client, config, signer, row, definition, allow_tree_inventory=True, prefetched=None):
     """Keep Oracle's published ceiling separate from a compartment administrator's quota."""
     root = row["compartment"] == row["tenancy"]
     if not root:
@@ -93,9 +105,13 @@ def _observe(client, config, signer, row, definition):
         if row["availability_domain"]:
             args["availability_domain"] = row["availability_domain"]
         try:
-            available = client.get_resource_availability(
-                row["service"], row["limit"], row["compartment"], **args
-            ).data
+            key = (row["service"], row["limit"], row["compartment"], row["availability_domain"], row["subscription"])
+            response = prefetched.pop(key, None) if prefetched else None
+            if isinstance(response, Exception):
+                raise response
+            if response is None:
+                response = client.get_resource_availability(row["service"], row["limit"], row["compartment"], **args)
+            available = response.data
         except Exception as exc:
             note = "Usage lookup returned " + _reason(exc) + "."
             http_status = getattr(exc, "status", None)
@@ -110,11 +126,13 @@ def _observe(client, config, signer, row, definition):
     if effective is not None and effective < 0:
         effective = None
     has_inventory = (row["service"], row["limit"]) in TENANCY_INVENTORIES
+    if row["service"] == "identity" and not allow_tree_inventory:
+        has_inventory = False
     unverified_policy_inventory = False
     if used is None and has_inventory and row["scope_type"] == "GLOBAL" and root and not row["subscription"]:
+        row["eligible"] = False
         if row["service"] == "identity":
             # The operator who submits a request may have different visibility.
-            row["eligible"] = False
             unverified_policy_inventory = not row["complete_policy_inventory"]
         try:
             used, source, note = _inventory(config, signer, row)
@@ -122,6 +140,8 @@ def _observe(client, config, signer, row, definition):
                 note = "Policy inventory can be filtered by IAM. Full tenancy policy visibility is unconfirmed."
                 if used == 0:
                     used = None
+                elif used is not None and used > 0 and row["maximum"] is not None:
+                    row["lower_bound"] = True
             if used is None or unverified_policy_inventory:
                 status = "partial"
         except Exception as exc:
@@ -152,7 +172,8 @@ def _observe(client, config, signer, row, definition):
     return result
 
 
-def _service_observations(client, config, signer, base, compartments, filters, completed, visible_children):
+def _service_observations(client, config, signer, base, compartments, filters, completed, visible_children,
+                          progress=None, stage="", allow_tree_inventory=True, advertised=None, reader=None):
     coverage = []
     arguments = dict(compartment_id=base["tenancy"], service_name=base["service"], **filters)
     try:
@@ -168,6 +189,8 @@ def _service_observations(client, config, signer, base, compartments, filters, c
     yield from coverage
     with_values = {v.name for v in values}
     names = with_values.union(definitions)
+    if advertised is not None:
+        advertised.update(names)
     if not names and not coverage:
         yield _coverage(base, "catalog", "Limits.ListLimitDefinitions / ListLimitValues",
                         "OCI returned no definitions or values for this service.")
@@ -177,7 +200,9 @@ def _service_observations(client, config, signer, base, compartments, filters, c
             yield _coverage(base, pattern, "Limits catalog", "The regional catalog did not advertise this watch pattern.")
 
     # Definition-only rows stay visible even when OCI omits their limit values.
-    for item in values + [definitions[name] for name in sorted(definitions.keys() - with_values)]:
+    items = values + [definitions[name] for name in sorted(definitions.keys() - with_values)]
+    prepared, pending = [], {}
+    for item in items:
         definition = definitions.get(item.name)
         scope_type = getattr(item, "scope_type", None) or getattr(definition, "scope_type", None)
         domain = getattr(item, "availability_domain", None)
@@ -186,29 +211,45 @@ def _service_observations(client, config, signer, base, compartments, filters, c
         maximum = getattr(item, "value", None)
         if maximum is not None and maximum < 0:
             maximum = None
+        template = dict(base, limit=item.name, region=region, scope=scope, scope_type=scope_type,
+                        availability_domain=domain, maximum=maximum, service_maximum=maximum,
+                        maximum_source="Limits.ListLimitValues" if maximum is not None else None,
+                        eligible=getattr(definition, "is_eligible_for_limit_increase", None) is True
+                        and not getattr(definition, "is_deprecated", False))
+        prepared.append((template, definition))
+        if (reader and reader.capacity > 1 and scope_type in ("REGION", "GLOBAL", "AD")
+                and (scope_type != "AD" or domain) and getattr(definition, "is_resource_availability_supported", None) is not False):
+            for compartment in compartments:
+                if (base["service"], item.name, region, scope, compartment) not in completed:
+                    pending[(base["service"], item.name, compartment, domain, base["subscription"])] = None
+
+    cached = prefetch(pending, reader, progress, stage) if pending else {}
+    used_parallel = bool(cached)
+    last_notice = time.monotonic()
+    for index, (template, definition) in enumerate(prepared, 1):
+        if progress:
+            detail = f"{stage} — limit {index}/{len(items)} ({_progress_name(template['limit'])})"
+            now = time.monotonic()
+            if (not used_parallel and index == 1 and len(items) >= 20) or now - last_notice >= 15:
+                progress(detail)
+                last_notice = now
+            elif callable(getattr(progress, "detail", None)):
+                progress.detail(detail)
         targets = deque(compartments)
         while targets:
             compartment = targets.popleft()
-            key = (base["service"], item.name, region, scope, compartment)
+            key = (base["service"], template["limit"], template["region"], template["scope"], compartment)
             if key in completed:
                 continue
-            row = dict(base, limit=item.name, region=region, scope=scope, scope_type=scope_type,
-                       availability_domain=domain, compartment=compartment, maximum=maximum, service_maximum=maximum,
-                       maximum_source="Limits.ListLimitValues" if maximum is not None else None,
-                       eligible=getattr(definition, "is_eligible_for_limit_increase", None) is True
-                       and not getattr(definition, "is_deprecated", False))
-            observations = _observe(client, config, signer, row, definition)
-            if all(r["status"] == "measured" for r in observations) and definition is not None:
+            row = dict(template, compartment=compartment)
+            observations = _observe(reader or client, config, signer, row, definition, allow_tree_inventory, cached)
+            if (definition is not None and all(r["status"] == "measured" and r["source"] == "Limits.GetResourceAvailability"
+                                               for r in observations)):
                 completed.add(key)
             elif (visible_children and compartment == row["tenancy"] and row.get("usage_access_denied")
                   and getattr(definition, "is_resource_availability_supported", None) is True):
                 targets.extend(visible_children())
             yield from observations
-
-
-def _progress_name(value):
-    # A valid public service/region key contains no OCID, URL, or terminal escapes.
-    return value if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", value) else "(name withheld)"
 
 
 def collect_limits(config, signer, regions, options, progress=None):
@@ -220,11 +261,19 @@ def collect_limits(config, signer, regions, options, progress=None):
     only the listed compartments. The returned records are JSON-serializable.
     """
     tenancy = config["tenancy"]
+    workers = options.get("workers", 1)
+    if type(workers) is not int or not 1 <= workers <= 8:
+        raise ValueError("workers must be an integer from 1 through 8")
     compartments = _names(options.get("compartments")) or [tenancy]
     selected = _names(options.get("services"))
     if selected == ["ocir"]:
         return []  # The registry adapter handles this selection independently.
     selected = [service for service in selected if service != "ocir"]
+    inventory = None
+    supplemental = set()
+    if options.get("inventory_settings") is not None:
+        import pilot_inventory as inventory
+        supplemental = inventory.MANUAL_SERVICES | inventory.collector.FUNCTIONAL_LIMITS_BY_SERVICE.keys()
     subscription = options.get("subscription_id") or None
     filters = {"subscription_id": subscription} if subscription else {}
     regions = _names(regions) or [config["region"]]
@@ -248,24 +297,31 @@ def collect_limits(config, signer, regions, options, progress=None):
     rows = []
 
     @lru_cache(maxsize=1)
-    def visible_children():
-        # A Limits permission can be granted in a child compartment without a root grant.
-        # Discover the active, visible subtree only when a supported root lookup is denied.
+    def accessible_children():
         try:
             identity = oci.identity.IdentityClient(dict(config, region=regions[0]), **credentials)
             children = _all_pages(identity.list_compartments, tenancy, compartment_id_in_subtree=True,
                                   access_level="ACCESSIBLE", lifecycle_state="ACTIVE")
             ids = list(dict.fromkeys(child.id for child in children if child.id and child.id != tenancy))
-            if ids:
-                return ids
-            note = "No visible active child compartments were returned. A compartment can be selected explicitly."
-            status = "unavailable"
+            return ids, None
         except Exception as exc:
-            note = "Child compartment discovery returned " + _reason(exc) + ". Select an authorized compartment explicitly."
-            status = "error"
+            return [], _reason(exc)
+
+    @lru_cache(maxsize=1)
+    def visible_children():
+        ids, error = accessible_children()
+        if ids:
+            return ids
+        note = ("Child compartment discovery returned " + error + ". Select an authorized compartment explicitly." if error else
+                "No visible active child compartments were returned. A compartment can be selected explicitly.")
+        status = "error" if error else "unavailable"
         rows.append(_coverage(dict(base, region="GLOBAL", api_region=regions[0], scope_type="GLOBAL", scope=tenancy),
                               "accessible-compartments", "IAM.ListCompartments", note, status))
         return []
+
+    def inventory_compartments():
+        ids, error = accessible_children()
+        return [tenancy, *ids], error is None
 
     fallback = None if options.get("compartments") else visible_children
     completed = set()
@@ -275,13 +331,18 @@ def collect_limits(config, signer, regions, options, progress=None):
             progress(f"{location} — discovering OCI services")
         region_config = dict(config, region=region)
         regional = dict(base, region=region, api_region=region, scope=region)
+        # Legacy direct collector callers retain the SDK's sequential default.
+        reader = (NativeReader(lambda cfg=region_config: oci.limits.LimitsClient(cfg, **credentials), workers,
+                               progress=progress) if "workers" in options else None)
         try:
             client = oci.limits.LimitsClient(region_config, **credentials)
         except Exception as exc:
             rows.append(_coverage(regional, "client", "Limits", _reason(exc), "error"))
-            continue
+            if not supplemental:
+                continue
+            client = None
         try:
-            catalog = {s.name for s in _all_pages(client.list_services, tenancy, **filters)}
+            catalog = {s.name for s in _all_pages(client.list_services, tenancy, **filters)} if client is not None else None
         except Exception as exc:
             rows.append(_coverage(regional, "list-services", "Limits.ListServices", _reason(exc), "error"))
             # A caller can have permission to list values even when discovery is denied.
@@ -295,7 +356,8 @@ def collect_limits(config, signer, regions, options, progress=None):
                                       "The selected service was absent from the regional catalog."))
         if catalog == set() and not selected:
             rows.append(_coverage(regional, "catalog", "Limits.ListServices", "No services were discovered."))
-            continue
+            if not supplemental:
+                continue
         if not selected and catalog is not None:
             expected = set(WATCH) - catalog
             if "email" in catalog:
@@ -303,17 +365,51 @@ def collect_limits(config, signer, regions, options, progress=None):
             for missing in sorted(expected):
                 rows.append(_coverage(dict(regional, service=missing), "catalog", "Limits.ListServices",
                                       "This watch family was absent from the regional catalog."))
+        if supplemental:
+            possible = [service for service in selected if service in supplemental] if selected else sorted(supplemental)
+            services = list(dict.fromkeys([*services, *possible]))
         for service_index, service in enumerate(services, 1):
+            stage = ""
             if progress:
-                progress(f"{location} — service {service_index}/{len(services)} ({_progress_name(service)})")
-            rows.extend(_service_observations(client, region_config, signer, dict(regional, service=service),
-                                              compartments, filters, completed, fallback))
+                stage = f"{location} — service {service_index}/{len(services)} ({_progress_name(service)})"
+                progress(stage)
+                if reader is not None:
+                    reader.stage = stage
+            base_service = dict(regional, service=service)
+            native = []
+            advertised = set()
+            if reader is not None and reader.halted:
+                native.append(_coverage(base_service, "rate-limit", "OCI Limits",
+                                        "Remaining regional Limits calls were suspended after HTTP 429.", "error"))
+            elif client is not None and (catalog is None or service in catalog):
+                native = list(_service_observations(client, region_config, signer, base_service,
+                              compartments, filters, completed, fallback, progress, stage,
+                              allow_tree_inventory=not (inventory and options.get("compartments")),
+                              advertised=advertised, reader=reader))
+            if inventory and service in supplemental:
+                native = inventory.supplement(native, base_service, region_config, signer, compartments, options,
+                                              inventory_compartments, advertised, progress, stage)
+            rows.extend(native)
+        if reader is not None and reader.halted:
+            rows.append(_coverage(regional, "availability-rate-limit", "Limits.GetResourceAvailability",
+                                  "The server's cooldown exceeded the scan wait budget or all retry attempts were throttled. "
+                                  "Remaining native Limits calls in this region were skipped.", "error"))
 
-    # When a GLOBAL read fails in one region, another region may return better data.
+    # A later region can return authoritative GLOBAL usage after an earlier region
+    # fell back to visible inventory, which may have a different kind or geographic scope.
+    confirmed_global = {(r["service"], r["limit"], r["compartment"]) for r in rows
+                        if r["kind"] == "service_limit" and r["region"] == "GLOBAL"
+                        and r["source"] == "Limits.GetResourceAvailability" and r["status"] == "measured"}
     best = {}
-    rank = {"error": 0, "unavailable": 1, "partial": 2, "measured": 3}
     for row in rows:
-        key = tuple(row[k] for k in ("region", "scope", "service", "limit", "compartment", "kind"))
-        if key not in best or rank[row["status"]] > rank[best[key]["status"]]:
+        substitute = row.get("native_scope_type") == "GLOBAL" or row.get("supplemental_only") or row["kind"] == "functional_limit"
+        if substitute and (row["service"], row["limit"], row["compartment"]) in confirmed_global:
+            continue
+        # A comparable inventory fallback shares the same persisted identity as its native limit.
+        kind = "service_limit" if row.get("tracks_service_limit") else row["kind"]
+        key = (row["region"], row["scope"], row["service"], row["limit"], row["compartment"],
+               row.get("availability_domain") or "", row.get("subscription") or "", kind)
+        previous = best.get(key)
+        if previous is None or _quality(row) > _quality(previous):
             best[key] = row
     return list(best.values())

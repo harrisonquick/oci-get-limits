@@ -19,6 +19,8 @@ import time
 
 BASE = Path(__file__).resolve().parent
 DEFAULT_DIR = Path.home() / ".local/state/oci-limit-pilot"
+DEFAULT_WORKERS = 4
+WORKER_COUNTS = range(1, 9)
 DEFAULT_POLICY = {"warn_percent": 80, "critical_percent": 90,
                   "warn_remaining": None, "critical_remaining": None, "enabled": True}
 MATCH_KEYS = {"service", "limit", "region", "scope", "kind", "compartment", "subscription"}
@@ -53,9 +55,13 @@ def validate_policy(policy):
 def settings(path=None):
     cfg = json.loads(Path(path).expanduser().read_text()) if path else {}
     allowed = {"regions", "services", "compartments", "subscription_id", "thresholds",
-               "rules", "ocir", "notifications", "stale_after_hours", "email", "complete_policy_inventory"}
+               "rules", "ocir", "notifications", "stale_after_hours", "email", "complete_policy_inventory",
+               "inventory_settings_file", "complete_inventory", "workers"}
     if not isinstance(cfg, dict) or set(cfg) - allowed:
         raise ValueError("Unrecognized top-level setting in pilot configuration")
+    workers = cfg.get("workers", DEFAULT_WORKERS)
+    if type(workers) is not int or workers not in WORKER_COUNTS:
+        raise ValueError("workers must be an integer from 1 to 8")
     for key in ("services", "compartments"):
         value = cfg.get(key, [])
         if not isinstance(value, list) or not all(isinstance(x, str) and x for x in value):
@@ -68,6 +74,16 @@ def settings(path=None):
         raise ValueError("subscription_id must be a subscription OCID")
     if type(cfg.get("complete_policy_inventory", False)) is not bool:
         raise ValueError("complete_policy_inventory must be a boolean")
+    if type(cfg.get("complete_inventory", False)) is not bool:
+        raise ValueError("complete_inventory must be a boolean")
+    if "inventory_settings_file" in cfg:
+        filename = cfg["inventory_settings_file"]
+        if not isinstance(filename, str) or not filename.strip():
+            raise ValueError("inventory_settings_file must name a settings file")
+        file = Path(path).expanduser().parent / Path(filename).expanduser()
+        if not file.is_file():
+            raise ValueError("The configured inventory_settings_file does not exist")
+        cfg["inventory_settings_file"] = str(file.resolve())
     ocir = cfg.get("ocir", {})
     cap_fields = {"complete_regional_inventory", "repository_limit", "images_per_repository_limit", "storage_gb_limit"}
     if not isinstance(ocir, dict) or set(ocir) - cap_fields - {"enabled", "region_overrides"}:
@@ -108,7 +124,7 @@ def settings(path=None):
     if not finite(hours) or hours <= 0:
         raise ValueError("stale_after_hours must be positive")
     return {**cfg, "thresholds": default, "rules": DEFAULT_RULES + rules, "regions": regions,
-            "notifications": notifications, "stale_after_hours": hours}
+            "notifications": notifications, "stale_after_hours": hours, "workers": workers}
 
 
 def quick_scan_settings(cfg, config):
@@ -154,12 +170,13 @@ def prepare_configured_drafts(conn, cfg):
 
 def classify(row, policy):
     used, maximum = row.get("used"), row.get("maximum")
-    if row["status"] != "measured" or not finite(used) or used < 0 or not finite(maximum) or maximum < 0:
+    lower_bound = row["status"] == "partial" and row.get("lower_bound") is True
+    if (row["status"] != "measured" and not lower_bound) or not finite(used) or used < 0 or not finite(maximum) or maximum < 0:
         return "Coverage", None, None
     if maximum == 0:
         if used > 0:
             return ("Critical" if policy["enabled"] else "Muted"), None, -used
-        return "No allocation", None, 0
+        return ("Coverage" if lower_bound else "No allocation"), None, 0
     percent, remaining = 100 * used / maximum, maximum - used
     if not policy["enabled"]:
         return "Muted", percent, remaining
@@ -167,11 +184,13 @@ def classify(row, policy):
         headroom = policy[prefix + "_remaining"]
         if percent >= policy[prefix + "_percent"] or (headroom is not None and remaining <= headroom):
             return name, percent, remaining
-    return "Healthy", percent, remaining
+    return ("Coverage" if lower_bound else "Healthy"), percent, remaining
 
 
 def family(row):
     service, name = row["service"].lower(), row["limit"].lower()
+    if service in ("queue", "streaming"):
+        return service.title()
     if service == "ocir":
         return "Container Registry"
     if "exadata" in name and "server" in name:
@@ -196,10 +215,19 @@ def family(row):
 
 
 def row_id(row):
+    if row.get("tracks_service_limit"):
+        # Keep alert history when inventory temporarily supplies the same native measurement.
+        row = {**row, "kind": "service_limit"}
     keys = ("tenancy", "service", "limit", "region", "availability_domain", "compartment",
             "subscription", "scope", "kind")
     key = json.dumps([row.get(k) or "" for k in keys], separators=(",", ":"))
     return hashlib.sha256(key.encode()).hexdigest()[:24]
+
+
+def quantity(value, unit):
+    if abs(value) == 1 and unit in ("seconds", "minutes", "hours", "days"):
+        unit = unit[:-1]
+    return f"{value:g} {unit}" if unit else f"{value:g}"
 
 
 def database(directory):
@@ -257,7 +285,7 @@ def store_scan(conn, observations, cfg, principal, regions, now):
             level, percent, remaining = classify(row, policy)
             row.update(id=identifier, level=level, percent=percent, remaining=remaining, policy=policy,
                        family=family(row), observed_at=now)
-            if row["status"] == "measured":
+            if row["status"] == "measured" or (row.get("lower_bound") and finite(row.get("used"))):
                 row["last_measured_at"] = row.get("sample_at") or now
             elif identifier in previous:
                 row["last_measured_at"] = previous[identifier].get("last_measured_at")
@@ -268,17 +296,25 @@ def store_scan(conn, observations, cfg, principal, regions, now):
             old = saved[0] if saved else None
             breach = level in ("Warning", "Critical")
             recovery = level == "Healthy" and old in ("Warning", "Critical")
-            if (level != old and (breach or recovery)) or (changed_topic and topic and breach):
+            # A smaller visible subset cannot prove a previous critical alert has cleared.
+            uncertain_downgrade = row.get("lower_bound") and old == "Critical" and level == "Warning"
+            if (level != old and not uncertain_downgrade and (breach or recovery)) or (changed_topic and topic and breach):
                 title = level if breach else "Recovered"
-                ratio = f" ({percent:.1f}%)" if percent is not None else ""
+                at_least = "at least " if row.get("lower_bound") else ""
+                at_most = "at most " if row.get("lower_bound") else ""
+                unit = row.get("unit")
+                ratio = f" ({at_least}{percent:.1f}%)" if percent is not None else ""
+                ceiling_source = f"\nCeiling source: {row['maximum_source']}" if row.get("maximum_source") else ""
                 body = (f"{title} | {row['service']} / {row['limit']}\n"
                         f"Scope: {row['region']} / {row.get('scope_label') or row['scope']}\n"
                         f"Tenancy: {row['tenancy']}\nCompartment: {row.get('compartment') or 'tenancy'}\n"
-                        f"Observed: {row['used']:g} of {row['maximum']:g}{ratio}; headroom {remaining:g}.\n"
-                        f"Source: {row['source']}\nAt: {now}\nObservation: {identifier}")
+                        f"Observed: {at_least}{quantity(row['used'], unit)} of {quantity(row['maximum'], unit)}{ratio}. "
+                        f"Headroom {at_most}{quantity(remaining, unit)}.\n"
+                        f"Source: {row['source']}{ceiling_source}\nAt: {now}\nObservation: {identifier}")
                 conn.execute("INSERT INTO events(id,happened,level,body,topic,topic_region) VALUES (?,?,?,?,?,?)",
                              (identifier, now, title, body, topic.get("topic_id"), topic.get("region")))
-            conn.execute("INSERT OR REPLACE INTO levels VALUES (?,?)", (identifier, level))
+            if not uncertain_downgrade:
+                conn.execute("INSERT OR REPLACE INTO levels VALUES (?,?)", (identifier, level))
         if scope == meta(conn, "scope"):
             for identifier in previous.keys() - seen:
                 old_row = previous[identifier]
@@ -396,6 +432,15 @@ def demo_rows():
                "source":"Synthetic sample", "note":"Usage unavailable in this example." if used is None else "",
                "availability_domain":scope if scope.startswith("Example AD") else None}
 
+    # Match the live inventory schema while keeping the offline demo independent of the OCI SDK.
+    yield {"tenancy": "demo", "compartment": "demo", "service": "streaming", "limit": "message-retention",
+           "region": "us-ashburn-1", "api_region": "us-ashburn-1", "scope": "PER_STREAM",
+           "scope_type": "PER_STREAM", "scope_label": "Peak across visible streams", "kind": "functional_limit",
+           "used": 6, "maximum": 7, "unit": "days", "maximum_display": "7 days",
+           "maximum_source": "Documented functional limit (sample)", "source": "Synthetic sample of Streaming inventory",
+           "status": "partial", "lower_bound": True, "eligible": False,
+           "note": "One visible stream retains messages for six days."}
+
 
 HEARTBEAT_SECONDS = 30
 
@@ -419,6 +464,13 @@ def scan_progress(enabled):
             print(stage, file=sys.stderr, flush=True)
             changed.notify()
 
+    def set_detail(message):
+        nonlocal stage
+        with changed:
+            stage = message
+
+    report.detail = set_detail
+
     def heartbeat():
         with changed:
             while not finished:
@@ -426,7 +478,7 @@ def scan_progress(enabled):
                     continue
                 if stage and not finished:
                     elapsed = int(time.monotonic() - started)
-                    print(f"Still working ({elapsed}s) — {stage}", file=sys.stderr, flush=True)
+                    print(f"Still working ({elapsed}s since last update) — {stage}", file=sys.stderr, flush=True)
 
     thread = threading.Thread(target=heartbeat, name="scan-progress", daemon=True)
     thread.start()
@@ -455,8 +507,12 @@ def scan(args, conn, directory, cfg):
             rows = list(demo_rows())
         else:
             progress("Loading the OCI SDK and authenticating")
+            from limits_inventory import collector
             import pilot_collect
             import pilot_ocir
+            settings_file = cfg.get("inventory_settings_file", BASE / "limits-settings.conf")
+            cfg = {**cfg, "inventory_settings": collector.load_script_settings(settings_file),
+                   "workers": getattr(args, "workers", None) or cfg["workers"]}
             sdk, config, signer = auth(args)
             if getattr(args, "quick", False):
                 cfg = quick_scan_settings(cfg, config)
@@ -512,6 +568,8 @@ def main(argv=None):
     scan_parser = sub.add_parser("scan", help="Scan the configured regions and publish configured alerts")
     scan_parser.add_argument("--quick", action="store_true",
                              help="Scan VCN and Container Registry in one region, respecting configured filters")
+    scan_parser.add_argument("--workers", type=int, choices=WORKER_COUNTS, metavar="1-8",
+                             help="Maximum concurrent Limits availability reads (default 4, use 1 for serial)")
     sub.add_parser("demo", help="Generate an offline dashboard with synthetic observations")
     sub.add_parser("dashboard", help="Regenerate the dashboard from the last committed scan")
     import pilot_requests
