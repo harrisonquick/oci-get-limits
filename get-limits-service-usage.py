@@ -16,6 +16,7 @@ from collections import defaultdict
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 
 import oci
@@ -255,16 +256,49 @@ def percent_used(used, limit_value, limit_name=""):
     return f"{(used / limit_value) * 100:.1f}%"
 
 
+# Dashboard planning and execution are scoped to one collection. CSV callers
+# use all operations with the SDK's original sequential behavior.
+_manual_scan = ContextVar("manual_scan", default=None)
+
+
+class _ManualScan:
+    def __init__(self, service, needed, executor):
+        self.executor = executor
+        self.needed = needed
+        self.operations = None if needed is None else {
+            operation for name in self.needed for operation in MANUAL_DEPENDENCIES[service][name]
+        }
+        self.errors = set()
+        self.lock = Lock()
+
+
+def _needs_operation(name):
+    scan = _manual_scan.get()
+    return scan is None or scan.operations is None or name in scan.operations
+
+
+def _needs_metric(name):
+    scan = _manual_scan.get()
+    return scan is None or scan.needed is None or name in scan.needed
+
+
+def _map_reads(operation, values, label):
+    scan = _manual_scan.get()
+    if scan is not None and scan.executor is not None:
+        return scan.executor.map(operation, values, label=label)
+    return map(operation, values)
+
+
 def paged(callable_obj, *args, **kwargs):
+    scan = _manual_scan.get()
+    if scan is not None and scan.executor is not None:
+        return scan.executor.pages(callable_obj, *args, **kwargs)
     return oci.pagination.list_call_get_all_results(callable_obj, *args, **kwargs).data
 
 
-_manual_read_errors = ContextVar("manual_read_errors", default=None)
-
-
 def _record_read_failure(operation, exc):
-    errors = _manual_read_errors.get()
-    if errors is not None:
+    scan = _manual_scan.get()
+    if scan is not None:
         name = getattr(operation, "__name__", type(operation).__name__)
         status = getattr(exc, "status", None)
         code = getattr(exc, "code", None) or type(exc).__name__
@@ -272,7 +306,8 @@ def _record_read_failure(operation, exc):
         if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", code):
             code = type(exc).__name__
         detail = f"{status} {code}" if isinstance(status, int) else code
-        errors.add(f"{name} ({detail})")
+        with scan.lock:
+            scan.errors.add(f"{name} ({detail})")
 
 
 def safe_paged(callable_obj, *args, **kwargs):
@@ -284,6 +319,9 @@ def safe_paged(callable_obj, *args, **kwargs):
 
 
 def create_client(client_class, config, signer=None, **kwargs):
+    scan = _manual_scan.get()
+    if scan is not None and scan.executor is not None:
+        return scan.executor.client(client_class, config, signer, **kwargs)
     if signer is None:
         return client_class(config, **kwargs)
     return client_class(config, signer=signer, **kwargs)
@@ -322,6 +360,9 @@ def load_auth(args):
 
 
 def paged_response_items(callable_obj, *args, **kwargs):
+    scan = _manual_scan.get()
+    if scan is not None and scan.executor is not None:
+        return scan.executor.pages(callable_obj, *args, **kwargs)
     items = []
     page = None
     seen_pages = set()
@@ -482,25 +523,42 @@ def exclude_states(resources, *states):
     return [resource for resource in resources if state_upper(resource) not in excluded]
 
 
-def list_by_compartments(callable_obj, compartment_ids, filter_deleted=False, **kwargs):
-    resources = []
-    for compartment_id in compartment_ids:
-        items = safe_paged(callable_obj, compartment_id=compartment_id, **kwargs)
-        for item in items:
-            if filter_deleted and is_deleted(item):
-                continue
-            resources.append(item)
-    return dedupe_by_id(resources)
+def list_by_compartments(client, operation_name, compartment_ids, filter_deleted=False, **kwargs):
+    if not _needs_operation(operation_name):
+        return []
+    operation = getattr(client, operation_name)
+
+    def read(compartment):
+        return safe_paged(operation, compartment_id=compartment, **kwargs)
+
+    pages = _map_reads(read, compartment_ids, operation_name)
+    return dedupe_by_id([item for items in pages for item in items if not filter_deleted or not is_deleted(item)])
+
+
+def _list_if_needed(client, operation_name, *args, **kwargs):
+    if not _needs_operation(operation_name):
+        return []
+    return safe_paged(getattr(client, operation_name), *args, **kwargs)
+
+
+def _child_lists(client, operation_name, resources):
+    if not _needs_operation(operation_name):
+        return ()
+
+    def read(resource):
+        return safe_paged(getattr(client, operation_name), resource.id)
+
+    return _map_reads(read, resources, operation_name)
 
 
 def get_identity_manual_usage(identity_client, tenancy_id, compartment_ids):
     usage = {}
 
-    users = safe_paged(identity_client.list_users, tenancy_id)
-    groups = safe_paged(identity_client.list_groups, tenancy_id)
-    dynamic_groups = safe_paged(identity_client.list_dynamic_groups, tenancy_id)
-    network_sources = safe_paged(identity_client.list_network_sources, tenancy_id)
-    domains = safe_paged(identity_client.list_domains, tenancy_id)
+    users = _list_if_needed(identity_client, "list_users", tenancy_id)
+    groups = _list_if_needed(identity_client, "list_groups", tenancy_id)
+    dynamic_groups = _list_if_needed(identity_client, "list_dynamic_groups", tenancy_id)
+    network_sources = _list_if_needed(identity_client, "list_network_sources", tenancy_id)
+    domains = _list_if_needed(identity_client, "list_domains", tenancy_id)
 
     usage["users-count"] = len(users)
     usage["groups-count"] = len(groups)
@@ -528,8 +586,8 @@ def get_identity_manual_usage(identity_client, tenancy_id, compartment_ids):
             domain_usage["external-user-domains-count"] += 1
     usage.update(domain_usage)
 
-    compartments = safe_paged(
-        identity_client.list_compartments,
+    compartments = _list_if_needed(
+        identity_client, "list_compartments",
         tenancy_id,
         compartment_id_in_subtree=True,
         access_level="ACCESSIBLE",
@@ -543,12 +601,14 @@ def get_identity_manual_usage(identity_client, tenancy_id, compartment_ids):
     policy_count = 0
     statement_count = 0
     statements_by_compartment = defaultdict(int)
-    for compartment_id in compartment_ids:
-        try:
-            policies = paged(identity_client.list_policies, compartment_id)
-        except Exception as exc:
-            _record_read_failure(identity_client.list_policies, exc)
-            continue
+
+    def read_policies(compartment):
+        return compartment, safe_paged(identity_client.list_policies, compartment)
+
+    policies_by_compartment = ()
+    if _needs_operation("list_policies"):
+        policies_by_compartment = _map_reads(read_policies, compartment_ids, "list_policies")
+    for compartment_id, policies in policies_by_compartment:
         policy_count += len(policies)
         direct_statement_count = sum(len(policy.statements or []) for policy in policies)
         statements_by_compartment[compartment_id] += direct_statement_count
@@ -588,22 +648,22 @@ def get_certificates_manual_usage(config, compartment_ids, signer=None):
     client = create_client(oci.certificates_management.CertificatesManagementClient, config, signer)
 
     certificates = list_by_compartments(
-        client.list_certificates,
+        client, "list_certificates",
         compartment_ids,
         filter_deleted=True,
     )
     certificate_authorities = list_by_compartments(
-        client.list_certificate_authorities,
+        client, "list_certificate_authorities",
         compartment_ids,
         filter_deleted=True,
     )
     ca_bundles = list_by_compartments(
-        client.list_ca_bundles,
+        client, "list_ca_bundles",
         compartment_ids,
         filter_deleted=True,
     )
     associations = list_by_compartments(
-        client.list_associations,
+        client, "list_associations",
         compartment_ids,
         filter_deleted=True,
     )
@@ -611,22 +671,13 @@ def get_certificates_manual_usage(config, compartment_ids, signer=None):
     versions_per_resource = []
     scheduled_deletion_versions_per_resource = []
 
-    for certificate in certificates:
-        versions = safe_paged(client.list_certificate_versions, certificate.id)
-        versions_per_resource.append(len(versions))
-        scheduled_deletion_versions_per_resource.append(
-            sum(1 for version in versions if getattr(version, "time_of_deletion", None))
-        )
-
-    for certificate_authority in certificate_authorities:
-        versions = safe_paged(
-            client.list_certificate_authority_versions,
-            certificate_authority.id,
-        )
-        versions_per_resource.append(len(versions))
-        scheduled_deletion_versions_per_resource.append(
-            sum(1 for version in versions if getattr(version, "time_of_deletion", None))
-        )
+    for name, resources in (("list_certificate_versions", certificates),
+                            ("list_certificate_authority_versions", certificate_authorities)):
+        for versions in _child_lists(client, name, resources):
+            versions_per_resource.append(len(versions))
+            scheduled_deletion_versions_per_resource.append(
+                sum(1 for version in versions if getattr(version, "time_of_deletion", None))
+            )
 
     associations_by_resource = defaultdict(int)
     for association in associations:
@@ -656,24 +707,24 @@ def get_batch_manual_usage(config, compartment_ids, signer=None):
     client = create_client(oci.batch.BatchComputingClient, config, signer)
 
     contexts = list_by_compartments(
-        client.list_batch_contexts,
+        client, "list_batch_contexts",
         compartment_ids,
         filter_deleted=True,
     )
     job_pools = list_by_compartments(
-        client.list_batch_job_pools,
+        client, "list_batch_job_pools",
         compartment_ids,
         filter_deleted=True,
     )
-    jobs = list_by_compartments(client.list_batch_jobs, compartment_ids)
-    tasks = list_by_compartments(client.list_batch_tasks, compartment_ids)
+    jobs = list_by_compartments(client, "list_batch_jobs", compartment_ids)
+    tasks = list_by_compartments(client, "list_batch_tasks", compartment_ids)
     task_environments = list_by_compartments(
-        client.list_batch_task_environments,
+        client, "list_batch_task_environments",
         compartment_ids,
         filter_deleted=True,
     )
     task_profiles = list_by_compartments(
-        client.list_batch_task_profiles,
+        client, "list_batch_task_profiles",
         compartment_ids,
         filter_deleted=True,
     )
@@ -734,7 +785,7 @@ def get_batch_manual_usage(config, compartment_ids, signer=None):
 def get_block_storage_manual_usage(config, compartment_ids, signer=None):
     client = create_client(oci.core.BlockstorageClient, config, signer)
     volume_groups = list_by_compartments(
-        client.list_volume_groups,
+        client, "list_volume_groups",
         compartment_ids,
         filter_deleted=True,
     )
@@ -749,23 +800,23 @@ def get_block_storage_manual_usage(config, compartment_ids, signer=None):
 def get_vcn_manual_usage(config, compartment_ids, signer=None):
     client = create_client(oci.core.VirtualNetworkClient, config, signer)
 
-    dhcp_options = list_by_compartments(client.list_dhcp_options, compartment_ids, filter_deleted=True)
-    drgs = list_by_compartments(client.list_drgs, compartment_ids, filter_deleted=True)
+    dhcp_options = list_by_compartments(client, "list_dhcp_options", compartment_ids, filter_deleted=True)
+    drgs = list_by_compartments(client, "list_drgs", compartment_ids, filter_deleted=True)
     internet_gateways = list_by_compartments(
-        client.list_internet_gateways,
+        client, "list_internet_gateways",
         compartment_ids,
         filter_deleted=True,
     )
-    nat_gateways = list_by_compartments(client.list_nat_gateways, compartment_ids, filter_deleted=True)
-    route_tables = list_by_compartments(client.list_route_tables, compartment_ids, filter_deleted=True)
+    nat_gateways = list_by_compartments(client, "list_nat_gateways", compartment_ids, filter_deleted=True)
+    route_tables = list_by_compartments(client, "list_route_tables", compartment_ids, filter_deleted=True)
     security_lists = list_by_compartments(
-        client.list_security_lists,
+        client, "list_security_lists",
         compartment_ids,
         filter_deleted=True,
     )
-    subnets = list_by_compartments(client.list_subnets, compartment_ids, filter_deleted=True)
+    subnets = list_by_compartments(client, "list_subnets", compartment_ids, filter_deleted=True)
     network_security_groups = list_by_compartments(
-        client.list_network_security_groups,
+        client, "list_network_security_groups",
         compartment_ids,
         filter_deleted=True,
     )
@@ -805,10 +856,9 @@ def get_vcn_manual_usage(config, compartment_ids, signer=None):
         if getattr(resource, "vcn_id", None):
             nsgs_by_vcn[resource.vcn_id] += 1
 
-    nsg_rule_counts = []
-    for nsg in network_security_groups:
-        rules = safe_paged(client.list_network_security_group_security_rules, nsg.id)
-        nsg_rule_counts.append(len(rules))
+    nsg_rule_counts = [len(rules) for rules in _child_lists(
+        client, "list_network_security_group_security_rules", network_security_groups
+    )]
 
     return {
         "dhcp-option-count": max(dhcp_options_by_vcn.values(), default=0),
@@ -827,22 +877,22 @@ def get_fast_connect_manual_usage(config, compartment_ids, signer=None):
     client = create_client(oci.core.VirtualNetworkClient, config, signer)
 
     cross_connects = exclude_states(
-        list_by_compartments(client.list_cross_connects, compartment_ids),
+        list_by_compartments(client, "list_cross_connects", compartment_ids),
         "TERMINATED",
         "TERMINATING",
     )
     cross_connect_groups = exclude_states(
-        list_by_compartments(client.list_cross_connect_groups, compartment_ids),
+        list_by_compartments(client, "list_cross_connect_groups", compartment_ids),
         "TERMINATED",
         "TERMINATING",
     )
     virtual_circuits = exclude_states(
-        list_by_compartments(client.list_virtual_circuits, compartment_ids),
+        list_by_compartments(client, "list_virtual_circuits", compartment_ids),
         "TERMINATED",
         "TERMINATING",
     )
     remote_peering_connections = exclude_states(
-        list_by_compartments(client.list_remote_peering_connections, compartment_ids),
+        list_by_compartments(client, "list_remote_peering_connections", compartment_ids),
         "TERMINATED",
         "TERMINATING",
     )
@@ -878,25 +928,23 @@ def get_fast_connect_manual_usage(config, compartment_ids, signer=None):
 def get_dns_manual_usage(config, compartment_ids, signer=None):
     client = create_client(oci.dns.DnsClient, config, signer)
 
-    zones = list_by_compartments(client.list_zones, compartment_ids, filter_deleted=True)
+    zones = list_by_compartments(client, "list_zones", compartment_ids, filter_deleted=True)
     steering_policies = list_by_compartments(
-        client.list_steering_policies,
+        client, "list_steering_policies",
         compartment_ids,
         filter_deleted=True,
     )
     steering_policy_attachments = list_by_compartments(
-        client.list_steering_policy_attachments,
+        client, "list_steering_policy_attachments",
         compartment_ids,
         filter_deleted=True,
     )
-    tsig_keys = list_by_compartments(client.list_tsig_keys, compartment_ids, filter_deleted=True)
+    tsig_keys = list_by_compartments(client, "list_tsig_keys", compartment_ids, filter_deleted=True)
 
-    records_count = 0
-    records_visible = False
-    for zone in zones:
+    def read_records(zone):
         zone_id = getattr(zone, "id", None)
         if not zone_id:
-            continue
+            return None
         kwargs = {}
         scope = (getattr(zone, "scope", "") or "").upper()
         if scope:
@@ -904,12 +952,14 @@ def get_dns_manual_usage(config, compartment_ids, signer=None):
         if scope == "PRIVATE" and getattr(zone, "view_id", None):
             kwargs["view_id"] = zone.view_id
         try:
-            records = paged_response_items(client.get_zone_records, zone_id, **kwargs)
+            return len(paged_response_items(client.get_zone_records, zone_id, **kwargs))
         except Exception as exc:
             _record_read_failure(client.get_zone_records, exc)
-            continue
-        records_visible = True
-        records_count += len(records)
+            return None
+
+    record_counts = []
+    if _needs_operation("get_zone_records"):
+        record_counts = [n for n in _map_reads(read_records, zones, "get_zone_records") if n is not None]
 
     usage = {
         "global-zone-count": sum(1 for zone in zones if (getattr(zone, "scope", "") or "").upper() == "GLOBAL"),
@@ -917,8 +967,8 @@ def get_dns_manual_usage(config, compartment_ids, signer=None):
         "steering-policy-count": len(steering_policies),
         "tsig-key-count": len(tsig_keys),
     }
-    if records_visible:
-        usage["records-count"] = records_count
+    if record_counts:
+        usage["records-count"] = sum(record_counts)
     return usage
 
 
@@ -926,9 +976,9 @@ def get_notifications_manual_usage(config, compartment_ids, signer=None):
     control_client = create_client(oci.ons.NotificationControlPlaneClient, config, signer)
     data_client = create_client(oci.ons.NotificationDataPlaneClient, config, signer)
 
-    topics = list_by_compartments(control_client.list_topics, compartment_ids, filter_deleted=True)
+    topics = list_by_compartments(control_client, "list_topics", compartment_ids, filter_deleted=True)
     subscriptions = list_by_compartments(
-        data_client.list_subscriptions,
+        data_client, "list_subscriptions",
         compartment_ids,
         filter_deleted=True,
     )
@@ -942,19 +992,14 @@ def get_notifications_manual_usage(config, compartment_ids, signer=None):
 def get_faas_manual_usage(config, compartment_ids, signer=None):
     client = create_client(oci.functions.FunctionsManagementClient, config, signer)
 
-    applications = list_by_compartments(client.list_applications, compartment_ids, filter_deleted=True)
-    functions = []
-    for application in applications:
-        functions.extend(safe_paged(client.list_functions, application.id))
-    functions = dedupe_by_id(
-        [function for function in functions if not is_deleted(function)]
-    )
+    applications = list_by_compartments(client, "list_applications", compartment_ids, filter_deleted=True)
+    function_lists = _child_lists(client, "list_functions", applications)
+    functions = dedupe_by_id([function for page in function_lists for function in page if not is_deleted(function)])
 
-    provisioned_concurrency_mb = 0
-    for function_summary in functions:
+    def provisioned_memory(function_summary):
         function_id = getattr(function_summary, "id", None)
         if not function_id:
-            continue
+            return 0
         try:
             function = client.get_function(function_id).data
         except Exception as exc:
@@ -963,10 +1008,10 @@ def get_faas_manual_usage(config, compartment_ids, signer=None):
         config_obj = getattr(function, "provisioned_concurrency_config", None)
         count = getattr(config_obj, "count", None)
         memory_in_mbs = getattr(function, "memory_in_mbs", None)
-        if count is None or memory_in_mbs is None:
-            continue
-        provisioned_concurrency_mb += count * memory_in_mbs
+        return count * memory_in_mbs if count is not None and memory_in_mbs is not None else 0
 
+    provisioned_concurrency_mb = (sum(_map_reads(provisioned_memory, functions, "get_function"))
+                                  if _needs_operation("get_function") else 0)
     return {
         "application-count": len(applications),
         "function-count": len(functions),
@@ -977,7 +1022,7 @@ def get_faas_manual_usage(config, compartment_ids, signer=None):
 def get_load_balancer_manual_usage(config, compartment_ids, signer=None):
     client = create_client(oci.load_balancer.LoadBalancerClient, config, signer)
     load_balancer_summaries = list_by_compartments(
-        client.list_load_balancers,
+        client, "list_load_balancers",
         compartment_ids,
         filter_deleted=True,
     )
@@ -987,11 +1032,15 @@ def get_load_balancer_manual_usage(config, compartment_ids, signer=None):
     listeners_per_lb = []
     max_rules_per_lb = []
 
-    for summary in load_balancer_summaries:
+    def read_balancer(summary):
         try:
-            load_balancer = client.get_load_balancer(summary.id).data
+            return client.get_load_balancer(summary.id).data
         except Exception as exc:
             _record_read_failure(client.get_load_balancer, exc)
+            return None
+
+    for load_balancer in _map_reads(read_balancer, load_balancer_summaries, "get_load_balancer"):
+        if load_balancer is None:
             continue
         backend_sets_per_lb.append(len(getattr(load_balancer, "backend_sets", {}) or {}))
         hostnames_per_lb.append(len(getattr(load_balancer, "hostnames", {}) or {}))
@@ -1016,12 +1065,11 @@ def get_load_balancer_manual_usage(config, compartment_ids, signer=None):
 
 def get_secrets_manual_usage(config, compartment_ids, signer=None):
     client = create_client(oci.vault.VaultsClient, config, signer)
-    secrets = list_by_compartments(client.list_secrets, compartment_ids, filter_deleted=True)
+    secrets = list_by_compartments(client, "list_secrets", compartment_ids, filter_deleted=True)
 
     versions_per_secret = []
     scheduled_deletion_per_secret = []
-    for secret in secrets:
-        versions = safe_paged(client.list_secret_versions, secret.id)
+    for versions in _child_lists(client, "list_secret_versions", secrets):
         versions_per_secret.append(len(versions))
         scheduled_deletion_per_secret.append(
             sum(1 for version in versions if getattr(version, "time_of_deletion", None))
@@ -1038,14 +1086,14 @@ def get_secrets_manual_usage(config, compartment_ids, signer=None):
 
 def get_resource_scheduler_manual_usage(config, compartment_ids, signer=None):
     client = create_client(oci.resource_scheduler.ScheduleClient, config, signer)
-    schedules = list_by_compartments(client.list_schedules, compartment_ids, filter_deleted=True)
+    schedules = list_by_compartments(client, "list_schedules", compartment_ids, filter_deleted=True)
     return {
         "schedule-count": len(schedules),
     }
 
 
 def get_regions_manual_usage(identity_client, tenancy_id):
-    subscriptions = safe_paged(identity_client.list_region_subscriptions, tenancy_id)
+    subscriptions = _list_if_needed(identity_client, "list_region_subscriptions", tenancy_id)
     return {
         "subscribed-region-count": len(subscriptions),
     }
@@ -1054,14 +1102,13 @@ def get_regions_manual_usage(identity_client, tenancy_id):
 def get_vcn_logging_usage(config, compartment_ids, signer=None):
     logging_client = create_client(oci.logging.LoggingManagementClient, config, signer)
     log_groups = list_by_compartments(
-        logging_client.list_log_groups,
+        logging_client, "list_log_groups",
         compartment_ids,
         filter_deleted=True,
     )
 
     flow_log_count = 0
-    for log_group in log_groups:
-        logs = safe_paged(logging_client.list_logs, log_group.id)
+    for logs in _child_lists(logging_client, "list_logs", log_groups):
         for log in logs:
             if is_deleted(log):
                 continue
@@ -1078,9 +1125,9 @@ def get_vcn_logging_usage(config, compartment_ids, signer=None):
 
 def get_container_engine_manual_usage(config, compartment_ids, signer=None):
     client = create_client(oci.container_engine.ContainerEngineClient, config, signer)
-    node_pools = list_by_compartments(client.list_node_pools, compartment_ids, filter_deleted=True)
+    node_pools = list_by_compartments(client, "list_node_pools", compartment_ids, filter_deleted=True)
     virtual_node_pools = list_by_compartments(
-        client.list_virtual_node_pools,
+        client, "list_virtual_node_pools",
         compartment_ids,
         filter_deleted=True,
     )
@@ -1106,16 +1153,24 @@ def get_container_engine_manual_usage(config, compartment_ids, signer=None):
 def read_usage_data(operation, *args, **kwargs):
     try:
         return operation(*args, **kwargs)
-    except (oci.exceptions.ServiceError, oci.exceptions.BaseRequestException) as exc:
+    except (oci.exceptions.ServiceError, oci.exceptions.BaseRequestException, ValueError) as exc:
+        if isinstance(exc, ValueError) and _manual_scan.get() is None:
+            raise
         method = args[0] if args and callable(args[0]) else operation
         _record_read_failure(method, exc)
         return None
 
 
-def usage_inventory(operation, compartment_ids, pager=paged):
+def usage_inventory(client, operation_name, compartment_ids, pager=paged):
+    if not _needs_operation(operation_name):
+        return None
+    operation = getattr(client, operation_name)
+
+    def read(compartment):
+        return read_usage_data(pager, operation, compartment_id=compartment)
+
     resources = []
-    for compartment_id in compartment_ids:
-        items = read_usage_data(pager, operation, compartment_id=compartment_id)
+    for items in _map_reads(read, compartment_ids, operation_name):
         if items is None:
             return None
         resources.extend(items)
@@ -1129,7 +1184,7 @@ def peak_usage(values):
 
 
 def get_queue_data_rates(config, queues, signer=None):
-    if not queues:
+    if not queues or not _needs_operation("summarize_metrics_data"):
         return {}
 
     client = create_client(oci.monitoring.MonitoringClient, config, signer)
@@ -1143,74 +1198,92 @@ def get_queue_data_rates(config, queues, signer=None):
     start = end - timedelta(minutes=15)
     usage = {}
     for name, operation in (("ingress-data-rate", "PUT"), ("egress-data-rate", "GET")):
+        if not _needs_metric(name):
+            continue
         query = oci.monitoring.models.SummarizeMetricsDataDetails(
             namespace="oci_queue",
             query=f'RequestsThroughput[1m]{{operation="{operation}"}}.groupBy(resourceId).sum()',
             start_time=start,
             end_time=end,
         )
-        rates = []
-        for compartment_id, queue_ids in queue_ids_by_compartment.items():
+        def read_rates(item):
+            compartment_id, queue_ids = item
             response = read_usage_data(client.summarize_metrics_data, compartment_id, query)
             if response is None:
-                rates = []
-                break
-            rates.extend(
+                return None
+            return [
                 point.value / 60
                 for series in response.data
                 if series.dimensions.get("resourceId") in queue_ids
                 for point in series.aggregated_datapoints
                 if point.value is not None
-            )
+            ]
+
+        rates = []
+        for part in _map_reads(read_rates, queue_ids_by_compartment.items(), "summarize_metrics_data"):
+            if part is None:
+                rates = []
+                break
+            rates.extend(part)
         usage[name] = peak_usage(rates)
     return usage
 
 
 def get_queue_manual_usage(config, compartment_ids, signer=None):
     admin = create_client(oci.queue.QueueAdminClient, config, signer)
-    queues = usage_inventory(admin.list_queues, compartment_ids, pager=paged_response_items)
+    queues = usage_inventory(admin, "list_queues", compartment_ids, pager=paged_response_items)
     if queues is None:
         return {}
 
     usage = {"queues-max-count": len(queues)}
     active_queues = [queue for queue in queues if state_upper(queue) in {"ACTIVE", "UPDATING"}]
-    list_groups = getattr(admin, "list_consumer_groups", None)
     message_clients = {}
-    samples = defaultdict(list)
-    for queue in active_queues:
-        detail = read_usage_data(admin.get_queue, queue.id)
-        settings = detail.data if detail is not None else None
-        samples["message-retention"].append(getattr(settings, "retention_in_seconds", None))
-        samples["message-visibility-timeout"].append(getattr(settings, "visibility_in_seconds", None))
-        samples["polling-timeout"].append(getattr(settings, "timeout_in_seconds", None))
+    client_lock = Lock()
 
-        if list_groups is not None:
-            groups = read_usage_data(paged_response_items, list_groups, queue_id=queue.id)
-            count = len(exclude_states(groups, "DELETED", "FAILED")) if groups is not None else None
-            samples["consumer-groups-per-queue"].append(count)
+    def measure_queue(queue):
+        values = {}
+        settings = None
+        if _needs_operation("get_queue"):
+            detail = read_usage_data(admin.get_queue, queue.id)
+            settings = detail.data if detail is not None else None
+        values["message-retention"] = getattr(settings, "retention_in_seconds", None)
+        values["message-visibility-timeout"] = getattr(settings, "visibility_in_seconds", None)
+        values["polling-timeout"] = getattr(settings, "timeout_in_seconds", None)
+
+        if _needs_operation("list_consumer_groups"):
+            list_groups = getattr(admin, "list_consumer_groups", None)
+            if list_groups is not None:
+                groups = read_usage_data(paged_response_items, list_groups, queue_id=queue.id)
+                values["consumer-groups-per-queue"] = len(exclude_states(groups, "DELETED", "FAILED")) if groups is not None else None
 
         endpoint = getattr(settings, "messages_endpoint", None) or getattr(queue, "messages_endpoint", None)
-        stats = None
-        channels = None
-        if endpoint:
-            if endpoint not in message_clients:
-                message_clients[endpoint] = create_client(
-                    oci.queue.QueueClient, config, signer, service_endpoint=endpoint
-                )
-            client = message_clients[endpoint]
-            response = read_usage_data(client.get_stats, queue.id)
-            stats = response.data.queue if response is not None else None
-            channels = read_usage_data(paged_response_items, client.list_channels, queue.id)
+        stats = channels = None
+        if endpoint and (_needs_operation("get_stats") or _needs_operation("list_channels")):
+            with client_lock:
+                if endpoint not in message_clients:
+                    message_clients[endpoint] = create_client(
+                        oci.queue.QueueClient, config, signer, service_endpoint=endpoint
+                    )
+                client = message_clients[endpoint]
+            if _needs_operation("get_stats"):
+                response = read_usage_data(client.get_stats, queue.id)
+                stats = response.data.queue if response is not None else None
+            if _needs_operation("list_channels"):
+                channels = read_usage_data(paged_response_items, client.list_channels, queue.id)
 
         in_flight = getattr(stats, "in_flight_messages", None)
         visible = getattr(stats, "visible_messages", None)
-        samples["channels-per-queue"].append(len(set(channels)) if channels is not None else None)
-        samples["in-flight-messages-per-queue"].append(in_flight)
-        samples["messages-per-queue"].append(
-            visible + in_flight if visible is not None and in_flight is not None else None
-        )
-        samples["storage-per-queue"].append(getattr(stats, "size_in_bytes", None))
+        values["channels-per-queue"] = len(set(channels)) if channels is not None else None
+        values["in-flight-messages-per-queue"] = in_flight
+        values["messages-per-queue"] = visible + in_flight if visible is not None and in_flight is not None else None
+        values["storage-per-queue"] = getattr(stats, "size_in_bytes", None)
+        return values
 
+    samples = defaultdict(list)
+    if any(_needs_operation(name) for name in ("get_queue", "list_consumer_groups", "get_stats", "list_channels")):
+        for values in _map_reads(measure_queue, active_queues, "get_queue"):
+            for name, value in values.items():
+                samples[name].append(value)
     usage.update({name: peak_usage(values) for name, values in samples.items()})
     usage.update(get_queue_data_rates(config, active_queues, signer))
     return usage
@@ -1219,27 +1292,153 @@ def get_queue_manual_usage(config, compartment_ids, signer=None):
 def get_streaming_manual_usage(config, compartment_ids, signer=None):
     client = create_client(oci.streaming.StreamAdminClient, config, signer)
     usage = {}
-    streams = usage_inventory(client.list_streams, compartment_ids)
+    streams = usage_inventory(client, "list_streams", compartment_ids)
     if streams is not None:
         partitions = [stream.partitions for stream in streams]
         if all(value is not None for value in partitions):
             usage["partition-count"] = sum(partitions)
 
-        retention_hours = []
-        for stream in streams:
-            if state_upper(stream) in {"ACTIVE", "UPDATING"}:
+        if _needs_operation("get_stream"):
+            def retention_hours(stream):
                 response = read_usage_data(client.get_stream, stream.id)
-                retention_hours.append(response.data.retention_in_hours if response is not None else None)
-        usage["message-retention"] = peak_usage(retention_hours)
+                return response.data.retention_in_hours if response is not None else None
 
-    for name, operation in (
-        ("connect-harness-count", client.list_connect_harnesses),
-        ("stream-pool-count", client.list_stream_pools),
+            active_streams = [stream for stream in streams if state_upper(stream) in {"ACTIVE", "UPDATING"}]
+            usage["message-retention"] = peak_usage(list(_map_reads(retention_hours, active_streams, "get_stream")))
+
+    for name, operation_name in (
+        ("connect-harness-count", "list_connect_harnesses"),
+        ("stream-pool-count", "list_stream_pools"),
     ):
-        resources = usage_inventory(operation, compartment_ids)
+        resources = usage_inventory(client, operation_name, compartment_ids)
         if resources is not None:
             usage[name] = len(resources)
     return usage
+
+
+# All reads needed to produce each inventory measurement, including parents of detail reads.
+_CERT_VERSIONS = ("list_certificates", "list_certificate_versions",
+                  "list_certificate_authorities", "list_certificate_authority_versions")
+_LB_DETAILS = ("list_load_balancers", "get_load_balancer")
+_QUEUE_DETAILS = ("list_queues", "get_queue")
+_QUEUE_STATS = (*_QUEUE_DETAILS, "get_stats")
+_SECRET_VERSIONS = ("list_secrets", "list_secret_versions")
+_POLICY_HIERARCHY = ("list_compartments", "list_policies")
+
+MANUAL_DEPENDENCIES = {
+    "batch-computing": {
+        "batch-context-count": ("list_batch_contexts",),
+        "batch-environment-count": ("list_batch_task_environments",),
+        "batch-fleet-per-context-count": ("list_batch_job_pools",),
+        "batch-job-count": ("list_batch_jobs",),
+        "batch-jobpool-count": ("list_batch_job_pools",),
+        "batch-task-count": ("list_batch_tasks",),
+        "batch-task-profile-count": ("list_batch_task_profiles",),
+        "batch-tasks-per-job-count": ("list_batch_tasks",),
+        "batch-concurrent-tasks-per-context-count": ("list_batch_jobs", "list_batch_tasks"),
+        "batch-concurrent-tasks-per-fleet-count": ("list_batch_jobs", "list_batch_tasks"),
+    },
+    "block-storage": {"volumes-per-group": ("list_volume_groups",)},
+    "certificates": {
+        "ca-bundles-count": ("list_ca_bundles",),
+        "certificate-authorities-count": ("list_certificate_authorities",),
+        "certificates-count": ("list_certificates",),
+        "associations-per-certificates-resource-count": ("list_associations",),
+        "versions-per-certificates-resource-count": _CERT_VERSIONS,
+        "versions-scheduled-deletion-per-certificates-resource-count": _CERT_VERSIONS,
+    },
+    "container-engine": {"node-count": ("list_node_pools", "list_virtual_node_pools")},
+    "dns": {
+        "global-zone-count": ("list_zones",),
+        "steering-policy-attachment-count": ("list_steering_policy_attachments",),
+        "steering-policy-count": ("list_steering_policies",),
+        "tsig-key-count": ("list_tsig_keys",),
+        "records-count": ("list_zones", "get_zone_records"),
+    },
+    "fast-connect": {
+        "cross-connect-1g-count": ("list_cross_connects",),
+        "cross-connect-10g-count": ("list_cross_connects",),
+        "cross-connect-100g-count": ("list_cross_connects",),
+        "cross-connect-400g-count": ("list_cross_connects",),
+        "cross-connect-count": ("list_cross_connects",),
+        "cross-connect-pending-loa-count": ("list_cross_connects",),
+        "cross-connect-group-count": ("list_cross_connect_groups",),
+        "remote-peering-connection-count": ("list_remote_peering_connections",),
+        "virtual-circuit-count": ("list_virtual_circuits",),
+    },
+    "faas": {
+        "application-count": ("list_applications",),
+        "function-count": ("list_applications", "list_functions"),
+        "provisioned-concurrency-mb": ("list_applications", "list_functions", "get_function"),
+    },
+    "identity": {
+        "users-count": ("list_users",),
+        "groups-count": ("list_groups",),
+        "dynamic-groups-count": ("list_dynamic_groups",),
+        "network-sources-count": ("list_network_sources",),
+        "free-domains-count": ("list_domains",),
+        "premium-domains-count": ("list_domains",),
+        "oracle-apps-domains-count": ("list_domains",),
+        "oracle-apps-premium-domains-count": ("list_domains",),
+        "external-user-domains-count": ("list_domains",),
+        "policies-count": ("list_policies",),
+        "statements-count": ("list_policies",),
+        POLICY_STATEMENTS_CHAIN_LIMIT: _POLICY_HIERARCHY,
+        POLICY_STATEMENTS_HIERARCHY_FALLBACK: _POLICY_HIERARCHY,
+    },
+    "load-balancer": {
+        "backend-sets-per-lb-count": _LB_DETAILS,
+        "hostnames-per-lb-count": _LB_DETAILS,
+        "lb-max-rules-count": _LB_DETAILS,
+        "listeners-per-lb-count": _LB_DETAILS,
+    },
+    "notifications": {
+        "subscription-count": ("list_subscriptions",),
+        "topic-count": ("list_topics",),
+    },
+    "queue": {
+        "queues-max-count": ("list_queues",),
+        "channels-per-queue": (*_QUEUE_DETAILS, "list_channels"),
+        "consumer-groups-per-queue": ("list_queues", "list_consumer_groups"),
+        "in-flight-messages-per-queue": _QUEUE_STATS,
+        "messages-per-queue": _QUEUE_STATS,
+        "storage-per-queue": _QUEUE_STATS,
+        "message-retention": _QUEUE_DETAILS,
+        "message-visibility-timeout": _QUEUE_DETAILS,
+        "polling-timeout": _QUEUE_DETAILS,
+        "ingress-data-rate": ("list_queues", "summarize_metrics_data"),
+        "egress-data-rate": ("list_queues", "summarize_metrics_data"),
+    },
+    "regions": {"subscribed-region-count": ("list_region_subscriptions",)},
+    "resource-scheduler": {"schedule-count": ("list_schedules",)},
+    "secrets": {
+        "max-versions-per-secret-count": _SECRET_VERSIONS,
+        "max-versions-scheduled-deletion-per-secret-count": _SECRET_VERSIONS,
+    },
+    "streaming": {
+        "partition-count": ("list_streams",),
+        "message-retention": ("list_streams", "get_stream"),
+        "connect-harness-count": ("list_connect_harnesses",),
+        "stream-pool-count": ("list_stream_pools",),
+    },
+    "vcn": {
+        "dhcp-option-count": ("list_dhcp_options",),
+        "drg-count": ("list_drgs",),
+        "internet-gateway-count": ("list_internet_gateways",),
+        "nat-gateway-count": ("list_nat_gateways",),
+        "networksecuritygroups-count": ("list_network_security_groups",),
+        "route-table-count": ("list_route_tables",),
+        "security-list-count": ("list_security_lists",),
+        "securityrules-per-networksecuritygroup-count": (
+            "list_network_security_groups", "list_network_security_group_security_rules"),
+        "subnet-count": ("list_subnets",),
+        "flow-log-config-count": ("list_log_groups", "list_logs"),
+    },
+}
+
+
+def manual_metric_names(service):
+    return set(MANUAL_DEPENDENCIES.get(service, ()))
 
 
 REGIONAL_USAGE_COLLECTORS = {
@@ -1276,28 +1475,41 @@ def manual_usage_by_service(config, identity_client, tenancy_id, compartment_ids
     return read(config, compartment_ids, signer) if read else {}
 
 
-def collect_manual(config, identity_client, tenancy_id, compartment_ids, service_name, signer=None):
+def collect_manual(config, identity_client, tenancy_id, compartment_ids, service_name, signer=None, *,
+                   needed=None, executor=None):
     """Return the manual inventory and any failed reads within this service scan.
 
     The inventory CLI retains its original fallback behavior. Dashboard callers
     must check the error tuple before treating any reported number as complete.
     Successful calls alone do not prove the caller can see the entire tenancy.
     """
+    if needed is not None:
+        needed = frozenset(needed)
+        unknown = needed - manual_metric_names(service_name)
+        if unknown:
+            raise ValueError(f"Unrecognized inventory measurements: {sorted(unknown)}")
+        if not needed:
+            return {}, ()
     if not compartment_ids:
         return {}, ("No compartment was selected for inventory.",)
-    errors = set()
-    token = _manual_read_errors.set(errors)
+    scan = _ManualScan(service_name, needed, executor)
+    token = _manual_scan.set(scan)
     try:
+        if executor is not None and service_name in ("identity", "regions"):
+            identity_client = create_client(oci.identity.IdentityClient, config, signer)
         usage = manual_usage_by_service(config, identity_client, tenancy_id, compartment_ids, service_name, signer)
     except Exception as exc:
         _record_read_failure(manual_usage_by_service, exc)
         usage = {}
     finally:
-        _manual_read_errors.reset(token)
-    if errors:
-        # A denied or incomplete read can look identical to an empty resource list.
+        _manual_scan.reset(token)
+    if scan.needed is not None:
+        # Skipped list dependencies produce internal empty lists for the reducer.
+        # Their unrequested, artificial zero counts must never leave this module.
+        usage = {name: count for name, count in usage.items() if name in scan.needed}
+    if scan.errors:
         usage = {name: None if count == 0 else count for name, count in usage.items()}
-    return usage, tuple(sorted(errors))
+    return usage, tuple(sorted(scan.errors))
 
 
 def fetch_usage(

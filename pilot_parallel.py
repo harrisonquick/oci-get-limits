@@ -50,11 +50,15 @@ def _transient(exc):
             or (status == 409 and getattr(exc, "code", None) in ("IncorrectState", "LockConflict")))
 
 
-class NativeReader:
-    """One pacing and throttling gate per region; clients belong to their calling thread."""
+class ReadGate:
+    """Pace and retry individual read attempts sharing one OCI endpoint."""
 
-    def __init__(self, make_client, workers, *, progress=None, clock=None, wait=None):
-        self.make_client = make_client
+    read_label = "availability reads"
+    suspended_label = "native Limits reads"
+    scope_label = "in this region"
+    suspension_error = AvailabilityThrottled
+
+    def __init__(self, workers, *, progress=None, clock=None, wait=None):
         self.capacity = workers
         self.progress = progress
         self.stage = "OCI Limits"
@@ -62,7 +66,6 @@ class NativeReader:
         self.changed = threading.Condition()
         self.clock = clock or time.monotonic
         self.wait = wait or self.changed.wait
-        self.clients = threading.local()
         self.next_start = 0.0
         self.throttled = self.halted = self.cancelled = False
         self.no_retry = oci.retry.NoneRetryStrategy()
@@ -78,7 +81,7 @@ class NativeReader:
                 if self.cancelled:
                     raise CancelledError()
                 if self.halted:
-                    raise AvailabilityThrottled()
+                    raise self.suspension_error()
                 delay = max(not_before, self.next_start) - self.clock()
                 if self.active < self.capacity and delay <= 0:
                     self.active += 1
@@ -86,15 +89,12 @@ class NativeReader:
                     return
                 self.wait(delay if delay > 0 else None)
 
-    def get_resource_availability(self, service, name, compartment, **scope):
+    def call(self, operation, *args, **kwargs):
         not_before = 0.0
         for attempt in range(1, MAX_ATTEMPTS + 1):
             self._enter(not_before)
             try:
-                if not hasattr(self.clients, "client"):
-                    self.clients.client = self.make_client()
-                return self.clients.client.get_resource_availability(
-                    service, name, compartment, retry_strategy=self.no_retry, **scope)
+                return operation(*args, retry_strategy=self.no_retry, **kwargs)
             except Exception as exc:
                 throttled = getattr(exc, "status", None) == 429
                 if not throttled and (attempt == MAX_ATTEMPTS or not _transient(exc)):
@@ -112,16 +112,33 @@ class NativeReader:
                         self.halted = self.halted or delay > MAX_WAIT or attempt == MAX_ATTEMPTS
                         if self.progress and (first or self.halted):
                             if self.halted:
-                                self.progress(f"{self.stage} — HTTP 429; suspending remaining native Limits reads in this region")
+                                self.progress(f"{self.stage} — HTTP 429; suspending remaining {self.suspended_label} {self.scope_label}")
                             else:
-                                self.progress(f"{self.stage} — HTTP 429; pausing availability reads for at least "
-                                              f"{math.ceil(delay)}s and continuing with one worker in this region")
+                                self.progress(f"{self.stage} — HTTP 429; pausing {self.read_label} for at least "
+                                              f"{math.ceil(delay)}s and continuing with one worker {self.scope_label}")
                         if self.halted:
                             raise
             finally:
                 with self.changed:
                     self.active -= 1
                     self.changed.notify_all()
+
+
+class NativeReader(ReadGate):
+    """One regional Limits gate with a separate SDK client in each worker."""
+
+    def __init__(self, make_client, workers, **options):
+        super().__init__(workers, **options)
+        self.make_client = make_client
+        self.clients = threading.local()
+
+    def get_resource_availability(self, service, name, compartment, **scope):
+        def read(**kwargs):
+            if not hasattr(self.clients, "client"):
+                self.clients.client = self.make_client()
+            return self.clients.client.get_resource_availability(service, name, compartment, **kwargs)
+
+        return self.call(read, **scope)
 
 
 def prefetch(keys, reader, progress, stage):

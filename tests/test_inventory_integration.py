@@ -48,7 +48,7 @@ class InventoryIntegrationTest(unittest.TestCase):
             SimpleNamespace(used=3, fractional_usage=None, effective_quota_value=None))
         self.retention = {"short-stream": 48, "long-stream": 144}
         self.admin.return_value.list_streams.side_effect = self.stream_page
-        self.admin.return_value.get_stream.side_effect = lambda key: response(
+        self.admin.return_value.get_stream.side_effect = lambda key, **kwargs: response(
             SimpleNamespace(retention_in_hours=self.retention[key]))
         self.admin.return_value.list_stream_pools.return_value = response([])
         self.admin.return_value.list_connect_harnesses.return_value = response([])
@@ -60,7 +60,7 @@ class InventoryIntegrationTest(unittest.TestCase):
         self.limits.list_limit_values.return_value = response([SimpleNamespace(
             name=name, value=100, scope_type=scope, availability_domain="ad-1" if scope == "AD" else None)])
 
-    def stream_page(self, compartment_id, page=None):
+    def stream_page(self, compartment_id, page=None, **kwargs):
         key, next_page = ("long-stream", None) if page else ("short-stream", "second")
         stream = SimpleNamespace(id=key, partitions=30, lifecycle_state="ACTIVE",
                                  compartment_id=compartment_id)

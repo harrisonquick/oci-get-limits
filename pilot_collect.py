@@ -1,6 +1,7 @@
 """Read scoped OCI Limits observations for the pilot dashboard."""
 
 from collections import deque
+from contextlib import nullcontext
 from fnmatch import fnmatchcase
 from functools import lru_cache
 import math
@@ -325,6 +326,7 @@ def collect_limits(config, signer, regions, options, progress=None):
 
     fallback = None if options.get("compartments") else visible_children
     completed = set()
+    confirmed_global = set()
     for region_index, region in enumerate(regions, 1):
         if progress:
             location = f"Region {region_index}/{len(regions)} ({_progress_name(region)})"
@@ -368,28 +370,35 @@ def collect_limits(config, signer, regions, options, progress=None):
         if supplemental:
             possible = [service for service in selected if service in supplemental] if selected else sorted(supplemental)
             services = list(dict.fromkeys([*services, *possible]))
-        for service_index, service in enumerate(services, 1):
-            stage = ""
-            if progress:
-                stage = f"{location} — service {service_index}/{len(services)} ({_progress_name(service)})"
-                progress(stage)
-                if reader is not None:
-                    reader.stage = stage
-            base_service = dict(regional, service=service)
-            native = []
-            advertised = set()
-            if reader is not None and reader.halted:
-                native.append(_coverage(base_service, "rate-limit", "OCI Limits",
-                                        "Remaining regional Limits calls were suspended after HTTP 429.", "error"))
-            elif client is not None and (catalog is None or service in catalog):
-                native = list(_service_observations(client, region_config, signer, base_service,
-                              compartments, filters, completed, fallback, progress, stage,
-                              allow_tree_inventory=not (inventory and options.get("compartments")),
-                              advertised=advertised, reader=reader))
-            if inventory and service in supplemental:
-                native = inventory.supplement(native, base_service, region_config, signer, compartments, options,
-                                              inventory_compartments, advertised, progress, stage)
-            rows.extend(native)
+        manager = inventory.InventoryExecutor(workers, progress=progress) if inventory else nullcontext()
+        with manager as executor:
+            for service_index, service in enumerate(services, 1):
+                stage = ""
+                if progress:
+                    stage = f"{location} — service {service_index}/{len(services)} ({_progress_name(service)})"
+                    progress(stage)
+                    if reader is not None:
+                        reader.stage = stage
+                if executor is not None:
+                    executor.stage = stage
+                base_service = dict(regional, service=service)
+                native = []
+                advertised = set()
+                if reader is not None and reader.halted:
+                    native.append(_coverage(base_service, "rate-limit", "OCI Limits",
+                                            "Remaining regional Limits calls were suspended after HTTP 429.", "error"))
+                elif client is not None and (catalog is None or service in catalog):
+                    native = list(_service_observations(client, region_config, signer, base_service,
+                                  compartments, filters, completed, fallback, progress, stage,
+                                  allow_tree_inventory=not (inventory and options.get("compartments")),
+                                  advertised=advertised, reader=reader))
+                confirmed_global.update((r["service"], r["limit"], r["compartment"]) for r in native
+                                        if r["kind"] == "service_limit" and r["region"] == "GLOBAL"
+                                        and r["source"] == "Limits.GetResourceAvailability" and r["status"] == "measured")
+                if inventory and service in supplemental:
+                    native = inventory.supplement(native, base_service, region_config, signer, compartments, options,
+                                                  inventory_compartments, advertised, progress, stage, executor, confirmed_global)
+                rows.extend(native)
         if reader is not None and reader.halted:
             rows.append(_coverage(regional, "availability-rate-limit", "Limits.GetResourceAvailability",
                                   "The server's cooldown exceeded the scan wait budget or all retry attempts were throttled. "
@@ -397,9 +406,6 @@ def collect_limits(config, signer, regions, options, progress=None):
 
     # A later region can return authoritative GLOBAL usage after an earlier region
     # fell back to visible inventory, which may have a different kind or geographic scope.
-    confirmed_global = {(r["service"], r["limit"], r["compartment"]) for r in rows
-                        if r["kind"] == "service_limit" and r["region"] == "GLOBAL"
-                        and r["source"] == "Limits.GetResourceAvailability" and r["status"] == "measured"}
     best = {}
     for row in rows:
         substitute = row.get("native_scope_type") == "GLOBAL" or row.get("supplemental_only") or row["kind"] == "functional_limit"

@@ -569,7 +569,7 @@ def main(argv=None):
     scan_parser.add_argument("--quick", action="store_true",
                              help="Scan VCN and Container Registry in one region, respecting configured filters")
     scan_parser.add_argument("--workers", type=int, choices=WORKER_COUNTS, metavar="1-8",
-                             help="Maximum concurrent Limits availability reads (default 4, use 1 for serial)")
+                             help="Maximum concurrent availability or service inventory reads (default 4, use 1 for serial)")
     sub.add_parser("demo", help="Generate an offline dashboard with synthetic observations")
     sub.add_parser("dashboard", help="Regenerate the dashboard from the last committed scan")
     import pilot_requests

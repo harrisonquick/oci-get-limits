@@ -20,7 +20,9 @@ python3 -m venv .venv
 
 Omit `--quick` to scan all ready subscribed regions. The terminal shows progress, then prints the dashboard path. Quick scans have separate state by default. Use `--state-dir DIR` per identity and scope. Keep the dashboard and SQLite database private. Instance principals can use `--instance-principal`.
 
-The scanner visits one region at a time with up to **four concurrent availability reads**. Use `scan --workers 2` to reduce load or `scan --workers 1` for serial reads. You can also set `"workers": 2` in your JSON. An HTTP 429 pauses availability reads, triggers exponential backoff with jitter, and reduces concurrency to one for that region. The scanner respects `Retry-After`. Three attempts per read are allowed. Persistent throttling or a requested wait over 60 seconds suspends the region’s remaining native Limits calls and leaves coverage gaps. [OCI request throttling](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/usingapi.htm#RequestThrottling)
+The scanner visits one region at a time. It uses the Limits API first, including a reported usage of zero. Michael’s collectors then read only the resources needed for missing usage or additional measurements. Progress shows which service needs inventory and how many measurements it is collecting.
+
+Up to **four reads run concurrently** during the Limits availability and service inventory stages. Use `scan --workers 2` to reduce load, `scan --workers 1` for serial reads, or set `"workers": 2` in your JSON. On HTTP 429 the affected endpoint shares a cooldown across workers, honors `Retry-After`, and slows to one worker. The scanner allows three attempts with exponential backoff and jitter. Persistent throttling or a requested wait over 60 seconds suspends reads to that endpoint for the rest of the region. Missing measurements appear under **Coverage gaps**. [OCI request throttling](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/usingapi.htm#RequestThrottling)
 
 ## Configure alerts
 
@@ -33,6 +35,8 @@ Warnings start at **80%** and critical alerts at **90%**. Copy [pilot.example.js
 Each scan records threshold transitions in **Alert history**. For recurring delivery, schedule the scan with cron. Set `notifications.topic_id` and `notifications.region` for an OCI Notifications topic with a confirmed subscription and give the scanning identity permission to publish.
 
 Visible inventory can prove that a threshold has been crossed. For example, a visible stream with six days of retention uses at least 85.7% of a seven-day ceiling. Below-threshold partial readings and unknown usage appear under **Coverage gaps**. Enable `complete_inventory` only with verified full regional inventory visibility. OCIR has a separate `ocir.complete_regional_inventory` setting and needs verified allowances for percentage alerts.
+
+For Batch Computing, the inherited inventory estimates for fleets per context and concurrent tasks per fleet use job pools as a proxy. Consult the measurement source when interpreting those two limits.
 
 ## Request an increase
 

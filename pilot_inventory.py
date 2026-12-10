@@ -2,6 +2,7 @@
 
 import math
 
+from inventory_parallel import InventoryExecutor
 from limits_inventory import MANUAL_SERVICES, collect_manual, collector
 
 # These legacy totals measure a different quantity from the named limit.
@@ -96,8 +97,35 @@ def apply_usage(row, raw, *, complete, errors, divisor=1, measurement_scope=None
     return row
 
 
+def inventory_demand(service, native, advertised, functional_names, confirmed_globals=()):
+    """Select only measurements the dashboard can use for this region and compartment."""
+    supported = collector.manual_metric_names(service)
+    # Unadvertised measurements can still produce inventory-only rows. IAM's two
+    # compatibility names only appear when used by a native row or configured cap.
+    aliases = {collector.POLICY_STATEMENTS_HIERARCHY_FALLBACK, collector.POLICY_STATEMENTS_CHAIN_LIMIT}
+    extra = (supported - advertised - aliases) | functional_names
+    missing = set()
+    missing_ad = set()
+    measured_or_other_scope = set()
+    for row in native:
+        name, scope = row["limit"], row["scope_type"]
+        if scope == "AD" and row.get("used") is None:
+            missing_ad.add(name)
+        else:
+            measured_or_other_scope.add(name)
+        if (row.get("used") is None and scope in ("REGION", "GLOBAL")
+                and row["kind"] in ("inventory", "service_limit") and (service, name) not in EXISTING_INVENTORIES
+                and (scope != "GLOBAL" or name not in confirmed_globals)):
+            missing.add(name)
+    # A regional total can provide context only if none of this name's ADs has
+    # native usage. The region-wide collector cannot fill any individual AD row.
+    regional_only = missing_ad - measured_or_other_scope if service not in ("identity", "regions") else set()
+    needed = supported & (missing | ((extra | regional_only) - set(confirmed_globals)))
+    return needed, regional_only
+
+
 def supplement(native, base, config, signer, compartments, options, discover_compartments, advertised,
-               progress=None, stage=""):
+               progress=None, stage="", executor=None, confirmed_global=()):
     """Keep native observations authoritative and query the shared collectors at most once per scope."""
     service, tenancy = base["service"], base["tenancy"]
     if service not in MANUAL_SERVICES and service not in collector.FUNCTIONAL_LIMITS_BY_SERVICE:
@@ -108,52 +136,71 @@ def supplement(native, base, config, signer, compartments, options, discover_com
 
     settings = {**collector.DEFAULT_SCRIPT_SETTINGS, **collector.FUNCTIONAL_LIMIT_DEFAULTS, **options["inventory_settings"]}
     extras = collector.synthetic_limit_values(service, settings, existing_limit_names=advertised)
+    functional_names = {item.name for item in extras}
     functional_scopes = {name: scope for name, scope, _ in collector.FUNCTIONAL_LIMITS_BY_SERVICE.get(service, ())}
     explicit = bool(options.get("compartments"))
-    output = list(native)
-    for row in native:
+    scoped_native = {compartment: [] for compartment in compartments}
+    for index, row in enumerate(native):
+        if row["kind"] == "coverage":
+            continue
         semantic = collector.SEMANTIC_SCOPE_OVERRIDES.get((service, row["limit"]))
-        if semantic and row["kind"] != "coverage":
+        if semantic:
             row["scope_label"] = scope_label(semantic)
-    for compartment_index, compartment in enumerate(compartments, 1):
+        if row["compartment"] in scoped_native:
+            scoped_native[row["compartment"]].append((index, row))
+
+    plan, regional_rollups = {}, {}
+    for compartment, records in scoped_native.items():
+        global_names = {name for svc, name, comp in confirmed_global if svc == service and comp == compartment}
+        needed, regional_rollups[compartment] = inventory_demand(
+            service, (row for _, row in records), advertised, functional_names, global_names)
+        # IAM reads tenancy-wide endpoints. Explicit compartment filters must never widen the scan.
+        allowed = service not in ("identity", "regions") or (compartment == tenancy and not explicit)
+        if needed and allowed and (service != "regions" or not advertised):
+            plan[compartment] = needed
+
+    def read(item):
+        compartment, needed = item
+        targets, discovered = ([compartment], False) if explicit else discover_compartments()
+        identity = None
+        try:
+            if executor is None and service in ("identity", "regions"):
+                identity = collector.create_client(collector.oci.identity.IdentityClient, config, signer)
+            usage, errors = collect_manual(config, identity, tenancy, targets, service, signer,
+                                          needed=needed, executor=executor)
+        except Exception as exc:
+            usage, errors = {}, (type(exc).__name__,)
+        return compartment, (usage, errors, discovered and options.get("complete_inventory") is True)
+
+    measurements = {}
+    if plan:
+        total = sum(len(needed) for needed in plan.values())
+        scopes = f" across {len(plan)} scopes" if len(plan) > 1 else ""
+        inventory_stage = f"{stage} — reading service inventory ({total} measurements{scopes})"
+        if progress:
+            progress(inventory_stage)
+        if executor is not None:
+            executor.stage = inventory_stage
+            measurements = dict(executor.map(read, plan.items(), label="inventory_scopes"))
+        else:
+            measurements = dict(map(read, plan.items()))
+    elif progress and service in MANUAL_SERVICES:
+        progress(f"{stage} — no supplemental inventory reads needed for the selected scope")
+
+    output = list(native)
+    for compartment, scoped_rows in scoped_native.items():
         scoped = dict(base, compartment=compartment)
         functional = [functional_row(scoped, item) for item in extras]
-        # IAM's collector always reads tenancy-wide endpoints. A child selection must never trigger that expansion.
-        allowed = service not in ("identity", "regions") or (compartment == tenancy and not explicit)
-        if service in MANUAL_SERVICES and allowed and (service != "regions" or not advertised):
-            if progress and compartment_index == 1:
-                progress(f"{stage} — reading service inventory")
-            if callable(getattr(progress, "detail", None)) and len(compartments) > 1:
-                progress.detail(f"{stage} — inventory scope {compartment_index}/{len(compartments)}")
-            if explicit:
-                targets, discovered = [compartment], False
-            else:
-                targets, discovered = discover_compartments()
-            identity = None
-            try:
-                if service in ("identity", "regions"):
-                    identity = collector.create_client(collector.oci.identity.IdentityClient, config, signer)
-                usage, errors = collect_manual(config, identity, tenancy, targets, service, signer)
-            except Exception as exc:
-                usage, errors = {}, (type(exc).__name__,)
-            complete = discovered and options.get("complete_inventory") is True
-        else:
-            usage, errors, complete = {}, (), False
-
+        regional_only = regional_rollups[compartment]
+        usage, errors, complete = measurements.get(compartment, ({}, (), False))
         if errors:
             output.append(dict(scoped, kind="coverage", limit="service-inventory-read", status="error",
                                source=f"{service} service inventory", note="Inventory reads failed: " + ", ".join(errors) + "."))
-        missing_ad_usage = set()
-        measured_or_other_scope = set()
-        for index, row in enumerate(native):
+        for index, row in scoped_rows:
             name = row["limit"]
             pair = (service, name)
-            if name not in usage or row["compartment"] != compartment or row["kind"] == "coverage":
+            if name not in usage:
                 continue
-            if row["scope_type"] == "AD" and row.get("used") is None:
-                missing_ad_usage.add(name)
-            else:
-                measured_or_other_scope.add(name)
             if (row.get("used") is not None or row["kind"] not in ("inventory", "service_limit")
                     or row["scope_type"] not in ("REGION", "GLOBAL") or pair in EXISTING_INVENTORIES):
                 continue
@@ -186,7 +233,6 @@ def supplement(native, base, config, signer, compartments, options, discover_com
         # A discovered inventory count can remain useful when OCI provides no matching ceiling.
         # Skip the private IAM compatibility alias and names already handled by native or functional rows.
         global_inventory = service in ("identity", "regions")
-        regional_only = set() if global_inventory else missing_ad_usage - measured_or_other_scope
         known = (advertised - regional_only) | {r["limit"] for r, _ in functional} | {
             collector.POLICY_STATEMENTS_HIERARCHY_FALLBACK, collector.POLICY_STATEMENTS_CHAIN_LIMIT}
         for name in sorted(usage.keys() - known):
