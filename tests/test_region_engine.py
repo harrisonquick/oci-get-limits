@@ -317,6 +317,63 @@ class RegionDeliveryTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT topic, COUNT(*) FROM events GROUP BY topic").fetchall(),
                          [(None, 2), ("second", 2)])
 
+    def test_digest_waits_for_scan_completion_and_ignores_unchanged_alerts(self):
+        cfg = dict(self.cfg, services=["example"], notifications=dict(self.cfg["notifications"], delivery_mode="per_scan"))
+        interrupted = True
+
+        def collect(config, signer, regions, *args, **kwargs):
+            region, = regions
+            if interrupted and region == "west":
+                raise KeyboardInterrupt
+            return [self.row(region, 83 if region == "west" else 95)]
+
+        def publish(topic, message, **kwargs):
+            self.assertEqual(topic, "first")
+            self.assertEqual(pilot.meta(self.db, "scan")["regions"], ["east", "west"])
+            self.assertTrue((self.directory / "dashboard.html").is_file())
+            self.assertIn("east: 1 Critical", message.body)
+            self.assertIn("west: 1 Warning", message.body)
+            self.assertIn("example / items", message.body)
+            self.assertEqual(message.title, "OCI limits | Scan digest")
+
+        with patch.object(pilot, "auth", return_value=self.auth), patch.object(pilot, "resolve_regions", return_value=["east", "west"]), \
+                patch("pilot_collect.collect_limits", side_effect=collect), patch("oci.ons.NotificationDataPlaneClient") as client, \
+                redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            send = client.return_value.publish_message
+            send.side_effect = publish
+            with self.assertRaises(KeyboardInterrupt):
+                pilot.scan(Namespace(command="scan"), self.db, self.directory, cfg)
+            send.assert_not_called()
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
+            interrupted = False
+            for concurrency in (2, 1):
+                self.assertEqual(pilot.scan(Namespace(command="scan", parallel_regions=concurrency),
+                                            self.db, self.directory, cfg), 0)
+            send.assert_called_once()
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events WHERE sent IS NOT NULL").fetchone()[0], 2)
+
+    def test_failed_digest_retries_together_with_new_changes_across_mode_switches(self):
+        cfg = dict(self.cfg, notifications=dict(self.cfg["notifications"], delivery_mode="per_scan"))
+        rows = [self.row("east", 85), self.row("west"), self.row("north")]
+        self.store(rows, self.cfg)
+        self.store(rows, cfg)
+        with patch("oci.ons.NotificationDataPlaneClient") as client:
+            send = client.return_value.publish_message
+            send.side_effect = [RuntimeError("offline"), None]
+            with self.assertRaises(RuntimeError):
+                pilot.publish_pending(self.db, cfg, self.auth[1], None)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events WHERE sent IS NULL").fetchone()[0], 3)
+            # West drops out of the latest scan, but its queued change still belongs in this digest.
+            latest = [self.row("east", 50), self.row("north")]
+            self.store(latest, cfg)
+            pilot.publish_pending(self.db, cfg, self.auth[1], None)
+            self.assertIn("west: 1 Critical", send.call_args.args[1].body)
+            self.assertIn("east: 1 Warning, 1 Recovered", send.call_args.args[1].body)
+            self.store(latest, self.cfg)
+            pilot.publish_pending(self.db, self.cfg, self.auth[1], None)
+            self.assertEqual(send.call_count, 2)
+        self.assertEqual(self.db.execute("SELECT COUNT(*), COUNT(sent) FROM events").fetchone(), (4, 4))
+
 
 if __name__ == "__main__":
     unittest.main()

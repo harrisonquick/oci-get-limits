@@ -338,3 +338,25 @@ class PilotTest(unittest.TestCase):
             path.write_text(json.dumps(invalid))
             with self.assertRaises(ValueError):
                 pilot.settings(path)
+
+    def test_notification_delivery_modes(self):
+        path = self.directory / "config.json"
+        topic = {"topic_id": "topic", "region": "test"}
+        for mode in ("per_region", "per_scan", "typo", None, []):
+            path.write_text(json.dumps({"notifications": dict(topic, delivery_mode=mode)}))
+            with self.subTest(mode=mode):
+                if mode in ("per_region", "per_scan"):
+                    self.assertEqual(pilot.settings(path)["notifications"]["delivery_mode"], mode)
+                else:
+                    with self.assertRaisesRegex(ValueError, "delivery_mode"):
+                        pilot.settings(path)
+
+    def test_digest_fits_one_message_with_many_regions_and_multibyte_names(self):
+        label = "界" * 500
+        events = [(i, "Critical", f"Critical | service / {label}\nScope: region-{i}-{label} / AD") for i in range(150)]
+        body = pilot.digest_body(events)
+        self.assertLess(len(body.encode("utf-8")), 64 * 1024)
+        self.assertIn("150 Critical", body)
+        self.assertIn("86 other regions", body)
+        self.assertIn("6 of 150", body)
+        self.assertIn("Alert history", body)

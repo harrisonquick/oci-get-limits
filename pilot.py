@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Scan OCI service limits, render a private dashboard and deliver state changes."""
 import argparse
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -122,10 +123,12 @@ def settings(path=None):
                                   or not isinstance(draft["reason"], str) or not draft["reason"].strip()):
             raise ValueError("A rule draft needs a positive integer total and a business reason")
     notifications = cfg.get("notifications", {})
-    if not isinstance(notifications, dict) or set(notifications) - {"topic_id", "region"}:
-        raise ValueError("notifications accepts a topic_id and region")
+    if not isinstance(notifications, dict) or set(notifications) - {"topic_id", "region", "delivery_mode"}:
+        raise ValueError("notifications accepts topic_id, region and optional delivery_mode")
     if notifications and not all(isinstance(notifications.get(k), str) and notifications[k].strip() for k in ("topic_id", "region")):
         raise ValueError("Configure both the existing Notifications topic_id and its region")
+    if notifications.get("delivery_mode", "per_region") not in ("per_region", "per_scan"):
+        raise ValueError("notifications.delivery_mode must be per_region or per_scan")
     hours = cfg.get("stale_after_hours", 24)
     if not finite(hours) or hours <= 0:
         raise ValueError("stale_after_hours must be positive")
@@ -288,6 +291,8 @@ def configure_alerts(conn, principal, topic):
     """Bind any durable alerts to this identity and remember which breaches need the new destination."""
     bind_scan(conn, principal)
     put_meta(conn, "principal", principal)
+    # Changing when we publish to a topic must preserve its pending and delivered alerts.
+    topic = {k: topic[k] for k in ("topic_id", "region")} if topic else {}
     previous_topic = meta(conn, "topic") or {}
     if topic == previous_topic:
         return
@@ -397,6 +402,39 @@ def store_scan(conn, observations, cfg, principal, regions, now):
         put_meta(conn, "scan", {"time": now, "regions": regions, "stale_after_hours": cfg["stale_after_hours"]})
 
 
+def digest_body(pending):
+    levels = ("Critical", "Warning", "Recovered")
+    totals = Counter()
+    by_region = defaultdict(Counter)
+    examples = defaultdict(list)
+    for _, level, body in pending:
+        # Use the recorded scope, even if a later scan no longer observes this limit.
+        heading, _, rest = body.partition("\n")
+        scope = rest.partition("\n")[0]
+        region = scope[7:].partition(" / ")[0] if scope.startswith("Scope: ") else ""
+        region = region or "Unknown region"
+        totals[level] += 1
+        by_region[region][level] += 1
+        if len(examples[level]) < 6:
+            limit_name = heading.partition(" | ")[2]
+            examples[level].append(f"{level} | {region[:64]} | {limit_name[:120]}")
+
+    def counts(group):
+        return ", ".join(f"{group[level]} {level}" for level in levels if group[level])
+
+    lines = [f"{len(pending)} OCI service limit alert changes ({counts(totals)}).", "", "By region"]
+    # Bound both line count and label length to stay below the 64 KiB ONS message limit in UTF-8.
+    regions = sorted(by_region)
+    for region in regions[:64]:
+        lines.append(f"{region[:64]}: {counts(by_region[region])}")
+    if len(regions) > 64:
+        lines.append(f"Plus {len(regions) - 64} other regions.")
+    sample = [line for level in levels for line in examples[level]][:6]
+    lines.extend(["", f"Selected changes ({len(sample)} of {len(pending)})", *sample, "",
+                  "Open Alert history in the private dashboard for the latest 200 individual changes."])
+    return "\n".join(lines)
+
+
 def publish_pending(conn, cfg, config, signer):
     topic = cfg["notifications"]
     if not topic:
@@ -410,6 +448,13 @@ def publish_pending(conn, cfg, config, signer):
     import oci
     auth_kwargs = {"signer": signer} if signer is not None else {}
     client = oci.ons.NotificationDataPlaneClient(dict(config, region=topic["region"]), **auth_kwargs)
+    if topic.get("delivery_mode") == "per_scan":
+        message = oci.ons.models.MessageDetails(title="OCI limits | Scan digest", body=digest_body(pending))
+        client.publish_message(topic["topic_id"], message, retry_strategy=oci.retry.NoneRetryStrategy())
+        with conn:
+            delivered = utc_now()
+            conn.executemany("UPDATE events SET sent=? WHERE seq=?", ((delivered, seq) for seq, _, _ in pending))
+        return
     for seq, level, body in pending:
         message = oci.ons.models.MessageDetails(title=f"OCI limits | {level}", body=f"{body}\nEvent: {seq}")
         client.publish_message(topic["topic_id"], message)
@@ -643,7 +688,9 @@ def scan(args, conn, directory, cfg):
                               f"({type(exc).__name__}). Queued messages will be retried.", file=sys.stderr, flush=True)
 
                 try:
-                    callbacks = {"on_region": deliver_region} if cfg["notifications"] else {}
+                    topic = cfg["notifications"]
+                    per_region = topic and topic.get("delivery_mode", "per_region") == "per_region"
+                    callbacks = {"on_region": deliver_region} if per_region else {}
                     rows = collect_regions(config, signer, regions, cfg, regional, **callbacks)
                 except KeyboardInterrupt:
                     progress(regional.summary(interrupted=True))

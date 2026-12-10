@@ -44,7 +44,7 @@ For Batch Computing, the inherited inventory estimates for fleets per context an
 
 ### Send alerts by email
 
-One OCI Notifications topic can receive **Warning**, **Critical**, and **Recovered** messages from every scanned region.
+One OCI Notifications topic can send subscribers a single digest of **Warning**, **Critical**, and **Recovered** changes across all scanned regions.
 
 1. **Create or select a topic.** In the OCI Console, select the region that will host the topic. Open **Developer Services → Application Integration → Notifications**, select the destination compartment, and choose **Create topic** or open an existing one. Copy the **topic OCID** from its details page and note the region identifier (for example, `us-ashburn-1`). [Create a topic](https://docs.oracle.com/en-us/iaas/Content/Notification/Tasks/create-topic.htm)
 
@@ -62,16 +62,19 @@ One OCI Notifications topic can receive **Warning**, **Critical**, and **Recover
    {
      "notifications": {
        "topic_id": "REPLACE_WITH_YOUR_TOPIC_OCID",
-       "region": "us-ashburn-1"
+       "region": "us-ashburn-1",
+       "delivery_mode": "per_scan"
      }
    }
    ```
 
-5. **Run the live scan.** From the repo root, run the command below. Schedule the same command with cron for recurring checks, using absolute paths to the Python executable, script, and config. Regional alerts can arrive as each region finishes. Tenancy-wide results and the dashboard are finalized at the end. The scanner retries pending messages.
+5. **Run the live scan.** With `per_scan`, the scanner publishes one digest when a scan finishes and there are new or previously undelivered changes. An unchanged scan with nothing pending sends no email. Open **Alert history** in the dashboard for individual changes. To receive individual alerts as regions finish, set `delivery_mode` to `per_region` (the default when omitted).
 
    ```sh
    .venv/bin/python pilot.py --profile DEFAULT --config pilot.local.json scan
    ```
+
+   For recurring checks, schedule this command with cron using absolute paths to the Python executable, script, and config.
 
 To check delivery without waiting for a threshold change, you can send one test message with the OCI CLI using the scanner’s identity. Replace the topic OCID and region, then verify receipt at the subscribed address. For an instance principal, use `--auth instance_principal` in place of `--profile DEFAULT`. [Publish a message](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/ons/message/publish.html)
 
@@ -83,7 +86,7 @@ oci ons message publish --profile DEFAULT --region us-ashburn-1 \
 ## Request an increase
 
 1. Open a measured, eligible OCI limit and copy **Prepare for human review**. Enter the new total and business reason to create a local draft. Threshold rules can also prepare drafts.
-2. An authorized approver in the same commercial tenancy runs the command below with the draft’s state directory, reviews the details, and types `SUBMIT` followed by the draft ID. Use `request-status` to check the outcome.
+2. An authorized approver in the same commercial tenancy runs the command below with the draft’s state directory. The scanner rechecks the live limit and usage, checks for an open request, and prompts for any OCI questionnaire answers. Typing `SUBMIT` followed by the draft ID authorizes a real request through the **OCI Limits Increase API**. Use `request-status DRAFT_ID` to check Oracle’s decision.
 
 ```sh
 .venv/bin/python pilot.py --state-dir DIR --profile APPROVER submit DRAFT_ID
