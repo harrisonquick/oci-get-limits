@@ -36,17 +36,49 @@ After a 429, workers for the affected endpoint honor `Retry-After`, back off wit
 
 Warnings start at **80%** and critical alerts at **90%**. Copy [pilot.example.json](pilot.example.json) to `pilot.local.json` to override thresholds by service, limit or region. For example, `"warn_remaining": 16` alerts when 16 or fewer E5 cores remain.
 
-```sh
-.venv/bin/python pilot.py --config pilot.local.json scan
-```
-
-For recurring delivery, schedule the scan with cron. Set `notifications.topic_id` and `notifications.region` for a topic with a confirmed subscription and grant the scanning identity permission to publish. Each completed region sends its threshold changes, even while an earlier region is still on screen. Tenancy-wide limits and inventory results that another region could supersede are evaluated at the end. The dashboard updates after the full scan. Pending messages are retried.
-
 The dashboard hides documented fixed ceilings from the default inventory and alerts. Select **State → Fixed limits only** to inspect them, or **All states (include fixed)** to see every row. For example, a VCN can have one internet gateway; additional NAT gateways can be requested. To silence an adjustable limit your team prefers to leave alone, add a rule such as `{"service":"vcn","limit":"nat-gateway-count","enabled":false}`. [Oracle gateway limits](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/default.htm#networking_limits)
 
 Visible inventory can prove that a threshold has been crossed. For example, a visible stream with six days of retention uses at least 85.7% of a seven-day ceiling. Below-threshold partial readings and unknown usage appear under **Coverage gaps**. Enable `complete_inventory` only with verified full regional inventory visibility. OCIR has a separate `ocir.complete_regional_inventory` setting and needs verified allowances for percentage alerts.
 
 For Batch Computing, the inherited inventory estimates for fleets per context and concurrent tasks per fleet use job pools as a proxy. Consult the measurement source when interpreting those two limits.
+
+### Send alerts by email
+
+One OCI Notifications topic can receive **Warning**, **Critical**, and **Recovered** messages from every scanned region.
+
+1. **Create or select a topic.** In the OCI Console, select the region that will host the topic. Open **Developer Services → Application Integration → Notifications**, select the destination compartment, and choose **Create topic** or open an existing one. Copy the **topic OCID** from its details page and note the region identifier (for example, `us-ashburn-1`). [Create a topic](https://docs.oracle.com/en-us/iaas/Content/Notification/Tasks/create-topic.htm)
+
+2. **Subscribe the recipients.** On the topic’s **Subscriptions** tab, choose **Create subscription → Email** and enter the team’s email address or distribution list. Have a recipient click the confirmation link and verify that the subscription is **Active**. [Create an email subscription](https://docs.oracle.com/en-us/iaas/Content/Notification/Tasks/create-subscription-email.htm)
+
+3. **Grant the scanner permission to publish.** Ask an IAM administrator to add the statement below in the topic’s compartment or a parent. Use the OCIDs of the scanning user’s IAM group and the topic’s compartment. For `--instance-principal`, replace `group id <scanner-group-ocid>` with `dynamic-group id <scanner-dynamic-group-ocid>`. This publish permission covers topics in the compartment’s scope and supplements the scanner’s existing read access. [Notifications IAM reference](https://docs.oracle.com/en-us/iaas/Content/Identity/Reference/notificationpolicyreference.htm)
+
+   ```text
+   Allow group id <scanner-group-ocid> to use ons-topics in compartment id <topic-compartment-ocid> where request.permission = 'ONS_TOPIC_PUBLISH'
+   ```
+
+4. **Set the destination in `pilot.local.json`.** Save this minimal configuration beside `pilot.py`, replacing the values with your topic OCID and its region. If you already have a config, add `notifications` as a top-level object alongside `rules` or `thresholds`. Git ignores `pilot.local.json`.
+
+   ```json
+   {
+     "notifications": {
+       "topic_id": "REPLACE_WITH_YOUR_TOPIC_OCID",
+       "region": "us-ashburn-1"
+     }
+   }
+   ```
+
+5. **Run the live scan.** From the repo root, run the command below. Schedule the same command with cron for recurring checks, using absolute paths to the Python executable, script, and config. Regional alerts can arrive as each region finishes. Tenancy-wide results and the dashboard are finalized at the end. The scanner retries pending messages.
+
+   ```sh
+   .venv/bin/python pilot.py --profile DEFAULT --config pilot.local.json scan
+   ```
+
+To check delivery without waiting for a threshold change, you can send one test message with the OCI CLI using the scanner’s identity. Replace the topic OCID and region, then verify receipt at the subscribed address. For an instance principal, use `--auth instance_principal` in place of `--profile DEFAULT`. [Publish a message](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/ons/message/publish.html)
+
+```sh
+oci ons message publish --profile DEFAULT --region us-ashburn-1 \
+  --topic-id 'REPLACE_WITH_YOUR_TOPIC_OCID' --body 'OCI Limit Monitor delivery test'
+```
 
 ## Request an increase
 
