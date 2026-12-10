@@ -476,6 +476,14 @@ def scan_progress(enabled):
 
     report.detail = set_detail
 
+    def resume(message, since):
+        nonlocal stage, started
+        with changed:
+            stage, started = message, since
+            changed.notify()
+
+    report.resume = resume
+
     def heartbeat():
         with changed:
             while not finished:
@@ -548,7 +556,7 @@ def scan(args, conn, directory, cfg):
                 workers = cfg["workers"]
                 progress(f"Scanning up to {count} regions at once with {workers} workers per region "
                          f"(up to {count * workers} concurrent reads)")
-                regional = RegionProgress(progress, regions)
+                regional = RegionProgress(progress, regions, heartbeat_seconds=HEARTBEAT_SECONDS)
                 try:
                     rows = collect_regions(config, signer, regions, cfg, regional)
                 except KeyboardInterrupt:
