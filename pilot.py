@@ -422,7 +422,7 @@ def digest_body(pending):
     def counts(group):
         return ", ".join(f"{group[level]} {level}" for level in levels if group[level])
 
-    lines = [f"{len(pending)} OCI service limit alert changes ({counts(totals)}).", "", "By region"]
+    lines = [f"OCI service limit alert changes ({len(pending)} total)", counts(totals), "", "By region"]
     # Bound both line count and label length to stay below the 64 KiB ONS message limit in UTF-8.
     regions = sorted(by_region)
     for region in regions[:64]:
