@@ -1,5 +1,5 @@
 import argparse
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -7,6 +7,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -114,6 +115,70 @@ class PilotTest(unittest.TestCase):
                 self.assertEqual(pilot.main(["--state-dir", str(self.directory), action]), 0)
         self.assertTrue((self.directory / "dashboard.html").is_file())
         self.assertEqual(len(self.events()), 4)
+
+    def test_quick_uses_only_selected_services_and_first_region(self):
+        config = {"region": "profile-region", "tenancy": "root"}
+        scoped = dict(self.cfg, services=["database", "ocir"], regions=["first", "second"],
+                      compartments=["child-1", "child-2"], subscription_id="subscription",
+                      notifications={"topic_id": "topic", "region": "notifier"})
+        quick = pilot.quick_scan_settings(scoped, config)
+        self.assertEqual(quick, {**scoped, "regions": ["first"], "services": ["ocir"]})
+        self.assertEqual(scoped["regions"], ["first", "second"])
+        self.assertEqual(scoped["services"], ["database", "ocir"])
+        disabled = dict(self.cfg, ocir={"enabled": False})
+        self.assertEqual(pilot.quick_scan_settings(disabled, config)["services"], ["vcn"])
+        for cfg in (dict(self.cfg, services=["database"]), dict(disabled, services=["ocir"])):
+            with self.assertRaisesRegex(ValueError, "vcn or enabled ocir"):
+                pilot.quick_scan_settings(cfg, config)
+
+    def test_quick_cli_collects_one_region_and_uses_separate_state(self):
+        import oci
+        import pilot_collect
+        import pilot_ocir
+        config = {"tenancy": "root", "user": "reader", "region": "profile-region"}
+        with patch.object(pilot, "DEFAULT_DIR", self.directory), \
+             patch.object(pilot, "auth", return_value=(oci, config, None)), \
+             patch.object(oci.identity, "IdentityClient") as discovery, \
+             patch.object(pilot_collect, "collect_limits", return_value=[]) as limits, \
+             patch.object(pilot_ocir, "collect_ocir", return_value=[]) as ocir, \
+             redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            for flags, output in (([], self.directory / "quick"),
+                                  (["--state-dir", str(self.directory / "custom")], self.directory / "custom")):
+                self.assertEqual(pilot.main([*flags, "scan", "--quick"]), 0)
+                self.assertTrue((output / "dashboard.html").is_file())
+                for collector in (limits, ocir):
+                    _, _, regions, cfg = collector.call_args.args[:4]
+                    self.assertEqual(regions, ["profile-region"])
+                    self.assertEqual(cfg["services"], ["vcn", "ocir"])
+                    self.assertEqual(cfg["compartments"], ["root"])
+            discovery.assert_not_called()
+            self.assertFalse((self.directory / "dashboard.html").exists())
+
+    def test_slow_stage_reports_to_stderr_until_interrupted(self):
+        heard = threading.Event()
+
+        class Capture(StringIO):
+            def write(self, text):
+                count = super().write(text)
+                if text.startswith("Still working"):
+                    heard.set()
+                return count
+
+        with patch.object(pilot, "HEARTBEAT_SECONDS", 0.01), redirect_stderr(Capture()) as err, \
+             redirect_stdout(StringIO()) as out:
+            with self.assertRaises(KeyboardInterrupt), pilot.scan_progress(True) as progress:
+                progress("Reading service usage")
+                self.assertTrue(heard.wait(5))
+                raise KeyboardInterrupt
+            self.assertTrue(err.getvalue().startswith("Reading service usage"))
+            self.assertEqual(out.getvalue(), "")
+            self.assertFalse(any(t.name == "scan-progress" for t in threading.enumerate()))
+
+    def test_interrupted_scan_reports_exit_130(self):
+        for action in ("scan", "demo"):
+            with patch.object(pilot, "scan", side_effect=KeyboardInterrupt), redirect_stderr(StringIO()) as err:
+                self.assertEqual(pilot.main(["--state-dir", str(self.directory), action]), 130)
+                self.assertIn("Scan interrupted.", err.getvalue())
 
     def test_scan_prepares_only_one_local_draft_after_region_discovery_denial(self):
         import oci

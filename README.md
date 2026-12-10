@@ -10,13 +10,15 @@ From the checkout on macOS or Linux with Python 3.10+, try the offline demo and 
 python3 pilot.py demo
 ```
 
-To scan your tenancy, use the `DEFAULT` API-key profile in `~/.oci/config`. Install the SDK once, then repeat the last command to refresh the dashboard.
+For a first live dashboard, use the `DEFAULT` API-key profile in `~/.oci/config`. Install the SDK once, then run a quick scan of VCN and Container Registry in the profile’s region.
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python pilot.py --profile DEFAULT scan
+.venv/bin/python pilot.py --profile DEFAULT scan --quick
 ```
+
+Each scan runs once and prints the dashboard path when it finishes. Progress appears in the terminal during collection. Omit `--quick` for the full catalog across ready subscribed regions. Quick scans use a separate state directory by default.
 
 On an OCI instance, use `--instance-principal` in place of `--profile DEFAULT`. Keep the dashboard and its SQLite database private. Use a separate `--state-dir DIR` for each scanning identity and access scope.
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Scan OCI service limits, render a private dashboard and deliver state changes."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 import fcntl
@@ -13,6 +14,8 @@ import shlex
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 
 BASE = Path(__file__).resolve().parent
 DEFAULT_DIR = Path.home() / ".local/state/oci-limit-pilot"
@@ -106,6 +109,20 @@ def settings(path=None):
         raise ValueError("stale_after_hours must be positive")
     return {**cfg, "thresholds": default, "rules": DEFAULT_RULES + rules, "regions": regions,
             "notifications": notifications, "stale_after_hours": hours}
+
+
+def quick_scan_settings(cfg, config):
+    """Limit collection to one region and the configured VCN and OCIR scope."""
+    selected = {name.strip() for name in cfg.get("services", [])}
+    services = [name for name in ("vcn", "ocir") if not selected or name in selected]
+    if not cfg.get("ocir", {}).get("enabled", True) and "ocir" in services:
+        services.remove("ocir")
+    if not services:
+        raise ValueError("Quick scan needs vcn or enabled ocir in the selected services.")
+    regions = cfg["regions"]
+    region = config["region"] if regions == "all" else regions[0].strip()
+    return {**cfg, "regions": [region], "services": services,
+            "compartments": cfg.get("compartments") or [config["tenancy"]]}
 
 
 def policy_for(row, cfg):
@@ -380,9 +397,51 @@ def demo_rows():
                "availability_domain":scope if scope.startswith("Example AD") else None}
 
 
+HEARTBEAT_SECONDS = 30
+
+
+@contextmanager
+def scan_progress(enabled):
+    """Report a live stage even when a synchronous SDK read is retrying."""
+    if not enabled:
+        yield lambda message: None
+        return
+
+    changed = threading.Condition()
+    stage = ""
+    started = time.monotonic()
+    finished = False
+
+    def report(message):
+        nonlocal stage, started
+        with changed:
+            stage, started = message, time.monotonic()
+            print(stage, file=sys.stderr, flush=True)
+            changed.notify()
+
+    def heartbeat():
+        with changed:
+            while not finished:
+                if changed.wait(timeout=HEARTBEAT_SECONDS):
+                    continue
+                if stage and not finished:
+                    elapsed = int(time.monotonic() - started)
+                    print(f"Still working ({elapsed}s) — {stage}", file=sys.stderr, flush=True)
+
+    thread = threading.Thread(target=heartbeat, name="scan-progress", daemon=True)
+    thread.start()
+    try:
+        yield report
+    finally:
+        with changed:
+            finished = True
+            changed.notify()
+        thread.join()
+
+
 def scan(args, conn, directory, cfg):
     lock = (directory / "scan.lock").open("a")
-    with lock:
+    with lock, scan_progress(args.command == "scan") as progress:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -395,9 +454,12 @@ def scan(args, conn, directory, cfg):
             regions = ["us-ashburn-1"]
             rows = list(demo_rows())
         else:
+            progress("Loading the OCI SDK and authenticating")
             import pilot_collect
             import pilot_ocir
             sdk, config, signer = auth(args)
+            if getattr(args, "quick", False):
+                cfg = quick_scan_settings(cfg, config)
             identity = config.get("user")
             if signer is not None:
                 cert = signer.leaf_certificate_retriever.get_certificate_as_certificate()
@@ -405,6 +467,7 @@ def scan(args, conn, directory, cfg):
             principal = {"tenancy":config["tenancy"], "identity":identity}
             bind_scan(conn, principal)
             discovery_error = None
+            progress("Resolving regions for the scan")
             try:
                 regions = resolve_regions(sdk, config, signer, cfg["regions"])
             except Exception as exc:
@@ -416,19 +479,23 @@ def scan(args, conn, directory, cfg):
                                    "eligible":False, "used":None, "maximum":None, "status":"error",
                                    "source":"IAM.ListRegionSubscriptions",
                                    "note":f"Region discovery failed ({type(exc).__name__}). Scanned the configured region only."}
-            rows = list(pilot_collect.collect_limits(config, signer, regions, cfg))
+            rows = list(pilot_collect.collect_limits(config, signer, regions, cfg, progress=progress))
             if discovery_error:
                 rows.append(discovery_error)
             if cfg.get("ocir", {}).get("enabled", True) and (not cfg.get("services") or "ocir" in cfg["services"]):
+                progress("Reading Container Registry inventory")
                 rows.extend(pilot_ocir.collect_ocir(config, signer, regions, cfg))
             if cfg.get("email", {}).get("enabled") and (not cfg.get("services") or {"email", "email-delivery"}.intersection(cfg["services"])):
+                progress("Reading Email Delivery metrics")
                 from pilot_email import collect_email
                 rows.extend(collect_email(config, signer, regions, cfg, rows))
+            progress("Saving observations and rendering the dashboard")
         store_scan(conn, rows, cfg, principal, regions, utc_now())
         prepare_configured_drafts(conn, cfg)
         destination = dashboard(conn, directory)
         print(f"{len(rows)} observations in {destination}", flush=True)
         if args.command == "scan" and cfg["notifications"]:
+            progress("Publishing pending notifications")
             publish_pending(conn, cfg, config, signer)
             dashboard(conn, directory)
         return 2 if any(r["status"] == "error" for r in rows) else 0
@@ -442,13 +509,20 @@ def main(argv=None):
     parser.add_argument("--oci-config", default="~/.oci/config")
     parser.add_argument("--instance-principal", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("scan", help="Scan the configured regions and publish configured alerts")
+    scan_parser = sub.add_parser("scan", help="Scan the configured regions and publish configured alerts")
+    scan_parser.add_argument("--quick", action="store_true",
+                             help="Scan VCN and Container Registry in one region, respecting configured filters")
     sub.add_parser("demo", help="Generate an offline dashboard with synthetic observations")
     sub.add_parser("dashboard", help="Regenerate the dashboard from the last committed scan")
     import pilot_requests
     pilot_requests.add_request_commands(sub)
     args = parser.parse_args(argv)
-    directory = (args.state_dir or (DEFAULT_DIR / "demo" if args.command == "demo" else DEFAULT_DIR)).expanduser()
+    default_dir = DEFAULT_DIR
+    if args.command == "demo":
+        default_dir = DEFAULT_DIR / "demo"
+    elif getattr(args, "quick", False):
+        default_dir = DEFAULT_DIR / "quick"
+    directory = (args.state_dir or default_dir).expanduser()
     os.umask(0o077)
     conn = database(directory)
     try:
@@ -463,6 +537,11 @@ def main(argv=None):
                 dashboard(conn, directory)
             return result
         return scan(args, conn, directory, settings(args.config))
+    except KeyboardInterrupt:
+        if args.command not in ("scan", "demo"):
+            raise
+        print("Scan interrupted.", file=sys.stderr)
+        return 130
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         print(f"Pilot: {exc}", file=sys.stderr)
         return 1

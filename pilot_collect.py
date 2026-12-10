@@ -3,6 +3,7 @@
 from collections import deque
 from fnmatch import fnmatchcase
 from functools import lru_cache
+import re
 
 import oci
 
@@ -205,7 +206,12 @@ def _service_observations(client, config, signer, base, compartments, filters, c
             yield from observations
 
 
-def collect_limits(config, signer, regions, options):
+def _progress_name(value):
+    # A valid public service/region key contains no OCID, URL, or terminal escapes.
+    return value if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", value) else "(name withheld)"
+
+
+def collect_limits(config, signer, regions, options, progress=None):
     """Collect the regional catalog and compare usages and ceilings at matching scopes.
 
     Pass region names or 'all'. Options are services, compartments, subscription_id,
@@ -263,7 +269,10 @@ def collect_limits(config, signer, regions, options):
 
     fallback = None if options.get("compartments") else visible_children
     completed = set()
-    for region in regions:
+    for region_index, region in enumerate(regions, 1):
+        if progress:
+            location = f"Region {region_index}/{len(regions)} ({_progress_name(region)})"
+            progress(f"{location} — discovering OCI services")
         region_config = dict(config, region=region)
         regional = dict(base, region=region, api_region=region, scope=region)
         try:
@@ -294,7 +303,9 @@ def collect_limits(config, signer, regions, options):
             for missing in sorted(expected):
                 rows.append(_coverage(dict(regional, service=missing), "catalog", "Limits.ListServices",
                                       "This watch family was absent from the regional catalog."))
-        for service in services:
+        for service_index, service in enumerate(services, 1):
+            if progress:
+                progress(f"{location} — service {service_index}/{len(services)} ({_progress_name(service)})")
             rows.extend(_service_observations(client, region_config, signer, dict(regional, service=service),
                                               compartments, filters, completed, fallback))
 
