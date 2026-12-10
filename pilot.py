@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from pilot_requests import fixed_limit_info
 
 BASE = Path(__file__).resolve().parent
 DEFAULT_DIR = Path.home() / ".local/state/oci-limit-pilot"
@@ -173,16 +174,33 @@ def prepare_configured_drafts(conn, cfg):
             save_draft(conn, row, suggestion["total"], suggestion["reason"])
 
 
+def annotate_fixed(row):
+    info = fixed_limit_info(row)
+    if info:
+        row.update(fixed_limit=True, fixed_limit_note=info[0], fixed_limit_url=info[1], eligible=False)
+
+
+def suppress_pending_fixed(conn):
+    # A pending notification may have been queued by a version without fixed-limit classification.
+    pending = conn.execute("""SELECT DISTINCT o.id,o.data FROM events e JOIN observations o ON e.id=o.id
+        WHERE e.sent IS NULL AND e.topic IS NOT NULL""")
+    ids = [(ident,) for ident, data in pending if fixed_limit_info(json.loads(data))]
+    conn.executemany("UPDATE events SET topic=NULL,topic_region=NULL WHERE id=? AND sent IS NULL", ids)
+
+
 def classify(row, policy):
     used, maximum = row.get("used"), row.get("maximum")
+    fixed = fixed_limit_info(row) is not None
     lower_bound = row["status"] == "partial" and row.get("lower_bound") is True
     if (row["status"] != "measured" and not lower_bound) or not finite(used) or used < 0 or not finite(maximum) or maximum < 0:
-        return "Coverage", None, None
+        return ("Fixed" if fixed else "Coverage"), None, None
+    percent, remaining = (100 * used / maximum if maximum else None), maximum - used
+    if fixed:
+        return "Fixed", percent, remaining
     if maximum == 0:
         if used > 0:
             return ("Critical" if policy["enabled"] else "Muted"), None, -used
         return ("Coverage" if lower_bound else "No allocation"), None, 0
-    percent, remaining = 100 * used / maximum, maximum - used
     if not policy["enabled"]:
         return "Muted", percent, remaining
     for name, prefix in (("Critical", "critical"), ("Warning", "warn")):
@@ -242,6 +260,7 @@ def database(directory):
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS levels (id TEXT PRIMARY KEY, level TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS topic_refresh (id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS events (
             seq INTEGER PRIMARY KEY, id TEXT NOT NULL, happened TEXT NOT NULL, level TEXT NOT NULL,
             body TEXT NOT NULL, topic TEXT, topic_region TEXT, sent TEXT
@@ -265,61 +284,104 @@ def bind_scan(conn, principal):
         raise ValueError("This state directory belongs to another scanning identity. Select a separate --state-dir.")
 
 
-def store_scan(conn, observations, cfg, principal, regions, now):
+def configure_alerts(conn, principal, topic):
+    """Bind any durable alerts to this identity and remember which breaches need the new destination."""
     bind_scan(conn, principal)
+    put_meta(conn, "principal", principal)
+    previous_topic = meta(conn, "topic") or {}
+    if topic == previous_topic:
+        return
+    if previous_topic:
+        conn.execute("UPDATE events SET topic=NULL,topic_region=NULL WHERE sent IS NULL AND topic=? AND topic_region=?",
+                     (previous_topic["topic_id"], previous_topic["region"]))
+    conn.execute("DELETE FROM topic_refresh")
+    if topic:
+        conn.execute("INSERT INTO topic_refresh SELECT id FROM levels WHERE level IN ('Warning','Critical')")
+    put_meta(conn, "topic", topic)
+
+
+def evaluated_row(item, cfg, now):
+    row = dict(item)
+    annotate_fixed(row)
+    policy = policy_for(row, cfg)
+    level, percent, remaining = classify(row, policy)
+    row.update(id=row_id(row), level=level, percent=percent, remaining=remaining, policy=policy,
+               family=family(row), observed_at=now)
+    return row
+
+
+def record_transition(conn, row, topic):
+    level, identifier, now = row["level"], row["id"], row["observed_at"]
+    percent, remaining = row["percent"], row["remaining"]
+    if level == "Coverage":
+        return
+    saved = conn.execute("""SELECT level, topic_refresh.id IS NOT NULL FROM levels
+                             LEFT JOIN topic_refresh USING(id) WHERE levels.id=?""", (identifier,)).fetchone()
+    old, refresh = saved if saved else (None, False)
+    if level == old and not refresh:
+        return
+    # A smaller visible subset cannot prove a previous critical alert has cleared.
+    if row.get("lower_bound") and old == "Critical" and level == "Warning":
+        return
+    breach = level in ("Warning", "Critical")
+    recovery = level == "Healthy" and old in ("Warning", "Critical")
+    if breach or recovery:
+        title = level if breach else "Recovered"
+        at_least = "at least " if row.get("lower_bound") else ""
+        at_most = "at most " if row.get("lower_bound") else ""
+        unit = row.get("unit")
+        ratio = f" ({at_least}{percent:.1f}%)" if percent is not None else ""
+        ceiling_source = f"\nCeiling source: {row['maximum_source']}" if row.get("maximum_source") else ""
+        body = (f"{title} | {row['service']} / {row['limit']}\n"
+                f"Scope: {row['region']} / {row.get('scope_label') or row['scope']}\n"
+                f"Tenancy: {row['tenancy']}\nCompartment: {row.get('compartment') or 'tenancy'}\n"
+                f"Observed: {at_least}{quantity(row['used'], unit)} of {quantity(row['maximum'], unit)}{ratio}. "
+                f"Headroom {at_most}{quantity(remaining, unit)}.\n"
+                f"Source: {row['source']}{ceiling_source}\nAt: {now}\nObservation: {identifier}")
+        conn.execute("INSERT INTO events(id,happened,level,body,topic,topic_region) VALUES (?,?,?,?,?,?)",
+                     (identifier, now, title, body, topic.get("topic_id"), topic.get("region")))
+    if level != old:
+        conn.execute("INSERT OR REPLACE INTO levels VALUES (?,?)", (identifier, level))
+    if refresh:
+        conn.execute("DELETE FROM topic_refresh WHERE id=?", (identifier,))
+
+
+def record_region_alerts(conn, rows, cfg, principal):
+    now = utc_now()
+    seen = set()
+    with conn:
+        configure_alerts(conn, principal, cfg["notifications"])
+        for item in rows:
+            row = evaluated_row(item, cfg, now)
+            if row["id"] in seen:
+                raise ValueError(f"Duplicate observation from collectors: {row['service']}/{row['limit']} {row['scope']}")
+            seen.add(row["id"])
+            record_transition(conn, row, cfg["notifications"])
+
+
+def store_scan(conn, observations, cfg, principal, regions, now):
     topic = cfg["notifications"]
     seen = set()
     scope = {k: cfg.get(k) for k in ("regions", "services", "compartments", "subscription_id", "ocir", "email")}
-    previous_topic = meta(conn, "topic") or {}
-    changed_topic = topic != previous_topic
     previous = {i: json.loads(data) for i, data in conn.execute("SELECT id,data FROM observations")}
     gaps = {(r["region"], r["service"]) for r in observations
             if r["kind"] == "coverage" and r["status"] == "error"}
     with conn:
+        configure_alerts(conn, principal, topic)
+        suppress_pending_fixed(conn)
         conn.execute("DELETE FROM observations")
-        if changed_topic and previous_topic:
-            conn.execute("UPDATE events SET topic=NULL,topic_region=NULL WHERE sent IS NULL AND topic=? AND topic_region=?",
-                         (previous_topic["topic_id"], previous_topic["region"]))
         for item in observations:
-            row = dict(item)
-            identifier = row_id(row)
+            row = evaluated_row(item, cfg, now)
+            identifier = row["id"]
             if identifier in seen:
                 raise ValueError(f"Duplicate observation from collectors: {row['service']}/{row['limit']} {row['scope']}")
             seen.add(identifier)
-            policy = policy_for(row, cfg)
-            level, percent, remaining = classify(row, policy)
-            row.update(id=identifier, level=level, percent=percent, remaining=remaining, policy=policy,
-                       family=family(row), observed_at=now)
             if row["status"] == "measured" or (row.get("lower_bound") and finite(row.get("used"))):
                 row["last_measured_at"] = row.get("sample_at") or now
             elif identifier in previous:
                 row["last_measured_at"] = previous[identifier].get("last_measured_at")
             conn.execute("INSERT INTO observations VALUES (?,?)", (identifier, json.dumps(row, allow_nan=False)))
-            if level == "Coverage":
-                continue
-            saved = conn.execute("SELECT level FROM levels WHERE id=?", (identifier,)).fetchone()
-            old = saved[0] if saved else None
-            breach = level in ("Warning", "Critical")
-            recovery = level == "Healthy" and old in ("Warning", "Critical")
-            # A smaller visible subset cannot prove a previous critical alert has cleared.
-            uncertain_downgrade = row.get("lower_bound") and old == "Critical" and level == "Warning"
-            if (level != old and not uncertain_downgrade and (breach or recovery)) or (changed_topic and topic and breach):
-                title = level if breach else "Recovered"
-                at_least = "at least " if row.get("lower_bound") else ""
-                at_most = "at most " if row.get("lower_bound") else ""
-                unit = row.get("unit")
-                ratio = f" ({at_least}{percent:.1f}%)" if percent is not None else ""
-                ceiling_source = f"\nCeiling source: {row['maximum_source']}" if row.get("maximum_source") else ""
-                body = (f"{title} | {row['service']} / {row['limit']}\n"
-                        f"Scope: {row['region']} / {row.get('scope_label') or row['scope']}\n"
-                        f"Tenancy: {row['tenancy']}\nCompartment: {row.get('compartment') or 'tenancy'}\n"
-                        f"Observed: {at_least}{quantity(row['used'], unit)} of {quantity(row['maximum'], unit)}{ratio}. "
-                        f"Headroom {at_most}{quantity(remaining, unit)}.\n"
-                        f"Source: {row['source']}{ceiling_source}\nAt: {now}\nObservation: {identifier}")
-                conn.execute("INSERT INTO events(id,happened,level,body,topic,topic_region) VALUES (?,?,?,?,?,?)",
-                             (identifier, now, title, body, topic.get("topic_id"), topic.get("region")))
-            if not uncertain_downgrade:
-                conn.execute("INSERT OR REPLACE INTO levels VALUES (?,?)", (identifier, level))
+            record_transition(conn, row, topic)
         if scope == meta(conn, "scope"):
             for identifier in previous.keys() - seen:
                 old_row = previous[identifier]
@@ -331,8 +393,7 @@ def store_scan(conn, observations, cfg, principal, regions, now):
                 conn.execute("INSERT INTO observations VALUES (?,?)", (identifier, json.dumps(old_row)))
         conn.execute("DELETE FROM levels WHERE id NOT IN (SELECT id FROM observations)")
         put_meta(conn, "scope", scope)
-        put_meta(conn, "topic", topic)
-        put_meta(conn, "principal", principal)
+        conn.execute("DELETE FROM topic_refresh WHERE id NOT IN (SELECT id FROM levels)")
         put_meta(conn, "scan", {"time": now, "regions": regions, "stale_after_hours": cfg["stale_after_hours"]})
 
 
@@ -340,11 +401,15 @@ def publish_pending(conn, cfg, config, signer):
     topic = cfg["notifications"]
     if not topic:
         return
+    with conn:
+        suppress_pending_fixed(conn)
+    pending = conn.execute("SELECT seq,level,body FROM events WHERE topic=? AND topic_region=? AND sent IS NULL ORDER BY seq",
+                           (topic["topic_id"], topic["region"])).fetchall()
+    if not pending:
+        return
     import oci
     auth_kwargs = {"signer": signer} if signer is not None else {}
     client = oci.ons.NotificationDataPlaneClient(dict(config, region=topic["region"]), **auth_kwargs)
-    pending = conn.execute("SELECT seq,level,body FROM events WHERE topic=? AND topic_region=? AND sent IS NULL ORDER BY seq",
-                           (topic["topic_id"], topic["region"])).fetchall()
     for seq, level, body in pending:
         message = oci.ons.models.MessageDetails(title=f"OCI limits | {level}", body=f"{body}\nEvent: {seq}")
         client.publish_message(topic["topic_id"], message)
@@ -365,6 +430,10 @@ def render_snapshot(conn, directory):
     if not scan:
         raise ValueError("Run scan or demo to populate this state directory first")
     rows = [json.loads(data) for data, in conn.execute("SELECT data FROM observations ORDER BY id")]
+    for row in rows:
+        if fixed_limit_info(row):
+            annotate_fixed(row)
+            row["level"], row["percent"], row["remaining"] = classify(row, row.get("policy") or DEFAULT_POLICY)
     events = [dict(zip(("id", "time", "level", "body", "delivery"), r)) for r in conn.execute("""
         SELECT id,happened,level,body,CASE WHEN sent IS NOT NULL THEN 'Published'
         WHEN topic IS NOT NULL THEN 'Pending' ELSE 'Local' END FROM events ORDER BY seq DESC LIMIT 200""")]
@@ -438,6 +507,10 @@ def demo_rows():
                "availability_domain":scope if scope.startswith("Example AD") else None}
 
     # Match the live inventory schema while keeping the offline demo independent of the OCI SDK.
+    yield {"tenancy": "demo", "compartment": "demo", "service": "vcn", "limit": "internet-gateway-count",
+           "region": "us-ashburn-1", "api_region": "us-ashburn-1", "scope": "PER_VCN", "scope_type": "PER_VCN",
+           "scope_label": "Peak per VCN", "kind": "inventory", "used": 1, "maximum": 1,
+           "status": "measured", "source": "Synthetic sample of VCN inventory", "eligible": False}
     yield {"tenancy": "demo", "compartment": "demo", "service": "streaming", "limit": "message-retention",
            "region": "us-ashburn-1", "api_region": "us-ashburn-1", "scope": "PER_STREAM",
            "scope_type": "PER_STREAM", "scope_label": "Peak across visible streams", "kind": "functional_limit",
@@ -550,15 +623,28 @@ def scan(args, conn, directory, cfg):
                                    "eligible":False, "used":None, "maximum":None, "status":"error",
                                    "source":"IAM.ListRegionSubscriptions",
                                    "note":f"Region discovery failed ({type(exc).__name__}). Scanned the configured region only."}
-            if "parallel_regions" in cfg:
+            if "parallel_regions" in cfg or cfg["notifications"]:
                 from pilot_region_progress import RegionProgress
-                count = min(len(regions), cfg["parallel_regions"])
+                count = min(len(regions), cfg.get("parallel_regions", 1))
                 workers = cfg["workers"]
                 progress(f"Scanning up to {count} regions at once with {workers} workers per region "
                          f"(up to {count * workers} concurrent reads)")
                 regional = RegionProgress(progress, regions, heartbeat_seconds=HEARTBEAT_SECONDS)
+
+                def deliver_region(region, regional_rows):
+                    record_region_alerts(conn, regional_rows, cfg, principal)
+                    try:
+                        publish_pending(conn, cfg, config, signer)
+                    except sqlite3.Error:
+                        raise
+                    except Exception as exc:
+                        # The checkpoint is durable; a delivery outage must not discard a scan.
+                        print(f"Notifications delivery pending after region {regions.index(region) + 1} of {len(regions)} "
+                              f"({type(exc).__name__}). Queued messages will be retried.", file=sys.stderr, flush=True)
+
                 try:
-                    rows = collect_regions(config, signer, regions, cfg, regional)
+                    callbacks = {"on_region": deliver_region} if cfg["notifications"] else {}
+                    rows = collect_regions(config, signer, regions, cfg, regional, **callbacks)
                 except KeyboardInterrupt:
                     progress(regional.summary(interrupted=True))
                     raise

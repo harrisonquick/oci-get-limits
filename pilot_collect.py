@@ -456,13 +456,16 @@ def collect_limits(config, signer, regions, options, progress=None, *, scan_cont
     return merge_observations(rows, confirmed_global)
 
 
+def is_global_substitute(row):
+    return row.get("native_scope_type") == "GLOBAL" or row.get("supplemental_only") or row["kind"] == "functional_limit"
+
+
 def merge_observations(rows, confirmed_global):
     # A later region can return authoritative GLOBAL usage after an earlier region
     # fell back to visible inventory, which may have a different kind or geographic scope.
     best = {}
     for row in rows:
-        substitute = row.get("native_scope_type") == "GLOBAL" or row.get("supplemental_only") or row["kind"] == "functional_limit"
-        if substitute and (row["service"], row["limit"], row["compartment"]) in confirmed_global:
+        if is_global_substitute(row) and (row["service"], row["limit"], row["compartment"]) in confirmed_global:
             continue
         # A comparable inventory fallback shares the same persisted identity as its native limit.
         kind = "service_limit" if row.get("tracks_service_limit") else row["kind"]

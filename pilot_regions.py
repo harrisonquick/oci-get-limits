@@ -77,7 +77,7 @@ def collect_additional(config, signer, regions, options, native, report, check=N
     return rows
 
 
-def collect_regions(config, signer, regions, options, progress):
+def collect_regions(config, signer, regions, options, progress, *, on_region=None):
     """Collect each resolved region with its own worker budget. Only return after all jobs succeed."""
     concurrency = options.get("parallel_regions", 1)
     if type(concurrency) is not int or not 1 <= concurrency <= 4:
@@ -103,15 +103,28 @@ def collect_regions(config, signer, regions, options, progress):
         state.completed.intersection_update(global_keys)
         return native, additional, state
 
-    if concurrency == 1:
-        results = [collect(index, region) for index, region in enumerate(regions)]
+    results = [None] * len(regions)
+
+    def accept(index, result):
+        results[index] = result
+        if on_region is not None:
+            native, additional, _ = result
+            # Later regions can supersede a GLOBAL limit or a regional inventory substitute.
+            # Only observations that survive cross-region reconciliation can alert now.
+            stable = [row for row in native if row["region"] == regions[index] and not pilot_collect.is_global_substitute(row)]
+            stable.extend(row for row in additional if row["region"] == regions[index])
+            on_region(regions[index], stable)
+
+    # Keep even a single collector moving while the coordinator delivers notifications.
+    if concurrency == 1 and on_region is None:
+        for index, region in enumerate(regions):
+            accept(index, collect(index, region))
     else:
-        results = [None] * len(regions)
         pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="oci-region")
         try:
             futures = {pool.submit(collect, i, region): i for i, region in enumerate(regions)}
             for future in as_completed(futures):
-                results[futures[future]] = future.result()
+                accept(futures[future], future.result())
         except BaseException:
             context.cancel()
             pool.shutdown(wait=True, cancel_futures=True)

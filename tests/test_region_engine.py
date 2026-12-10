@@ -1,11 +1,17 @@
+from argparse import Namespace
 from collections import Counter
 from concurrent.futures import CancelledError
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import oci
+import pilot
 import pilot_collect
 import pilot_parallel
 import pilot_regions
@@ -204,6 +210,112 @@ class RegionEngineTest(unittest.TestCase):
             self.scan(["first", "second"])
         resource.cancel.assert_called_once()
         self.assertFalse(any(r.complete.called for r in self.report.values()))
+
+
+class RegionDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.db = pilot.database(self.directory)
+        self.addCleanup(self.db.close)
+        self.principal = {"tenancy": "root", "identity": "reader"}
+        self.cfg = {**pilot.settings(), "notifications": {"topic_id": "first", "region": "east"},
+                    "services": ["example", "ocir"]}
+        self.auth = (oci, {"tenancy": "root", "user": "reader", "region": "east"}, None)
+
+    def row(self, region, used=95, **extra):
+        return dict({"tenancy": "root", "compartment": "root", "region": region, "scope": region,
+                     "service": "example", "limit": "items", "kind": "service_limit", "eligible": True,
+                     "used": used, "maximum": 100, "source": "Limits.GetResourceAvailability", "status": "measured"}, **extra)
+
+    def store(self, rows, cfg):
+        pilot.store_scan(self.db, rows, cfg, self.principal, ["east", "west"], "now")
+
+    def test_background_region_notifies_before_foreground_finishes_and_global_is_reconciled(self):
+        sent = Event()
+        slow_started = Event()
+        messages = []
+
+        def collect(config, signer, regions, options, progress, *, scan_context, read_state):
+            region, = regions
+            if region == "west":
+                self.assertTrue(slow_started.wait(4))
+                return [self.row("west", native_scope_type="GLOBAL")]
+            slow_started.set()
+            self.assertTrue(sent.wait(4), "the background OCIR alert must be published before east completes")
+            read_state.confirmed_global.add(("example", "items", "root"))
+            return [self.row("GLOBAL", 20, scope="root")]
+
+        def ocir(config, signer, regions, options, **kwargs):
+            return [self.row("west", kind="inventory", service="ocir")] if regions == ["west"] else []
+
+        def publish(topic, message):
+            messages.append(message.body)
+            self.assertEqual(topic, "first")
+            self.assertIsNone(pilot.meta(self.db, "scan"))
+            sent.set()
+
+        args = Namespace(command="scan", parallel_regions=2)
+        with patch.object(pilot, "auth", return_value=self.auth), patch.object(pilot, "resolve_regions", return_value=["east", "west"]), \
+                patch("pilot_collect.collect_limits", side_effect=collect), patch("pilot_ocir.collect_ocir", side_effect=ocir), \
+                patch("oci.ons.NotificationDataPlaneClient") as client, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            client.return_value.publish_message.side_effect = publish
+            self.assertEqual(pilot.scan(args, self.db, self.directory, self.cfg), 0)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("ocir / items", messages[0])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM observations").fetchone()[0], 2)
+        self.assertEqual(self.db.execute("SELECT level, sent IS NOT NULL FROM events").fetchall(), [("Critical", 1)])
+
+    def test_serial_interruption_keeps_checkpoint_and_retries_pending_event(self):
+        first_attempt = Event()
+
+        def collect(config, signer, regions, *args, **kwargs):
+            if regions == ["east"]:
+                return [self.row("east")]
+            self.assertTrue(first_attempt.wait(4))
+            raise KeyboardInterrupt()
+
+        def unavailable(*args):
+            first_attempt.set()
+            raise RuntimeError("notifications unavailable")
+
+        cfg = dict(self.cfg, services=["example"])
+        with patch.object(pilot, "auth", return_value=self.auth), patch.object(pilot, "resolve_regions", return_value=["east", "west"]), \
+                patch("pilot_collect.collect_limits", side_effect=collect), patch("oci.ons.NotificationDataPlaneClient") as client, \
+                redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            client.return_value.publish_message.side_effect = unavailable
+            with self.assertRaises(KeyboardInterrupt):
+                pilot.scan(Namespace(command="scan"), self.db, self.directory, cfg)
+        self.assertEqual(pilot.meta(self.db, "principal"), self.principal)
+        self.assertIsNone(pilot.meta(self.db, "scan"))
+        self.assertEqual(self.db.execute("SELECT level,sent FROM events").fetchall(), [("Critical", None)])
+        with self.assertRaises(ValueError):
+            pilot.record_region_alerts(self.db, [], cfg, dict(self.principal, identity="different-reader"))
+
+        with patch("oci.ons.NotificationDataPlaneClient") as client:
+            pilot.record_region_alerts(self.db, [self.row("east")], cfg, self.principal)
+            pilot.publish_pending(self.db, cfg, self.auth[1], None)
+            self.store([self.row("east")], cfg)
+            pilot.publish_pending(self.db, cfg, self.auth[1], None)
+            client.return_value.publish_message.assert_called_once()
+        self.assertEqual(self.db.execute("SELECT level,sent IS NOT NULL FROM events").fetchall(), [("Critical", 1)])
+
+    def test_topic_switch_survives_interruption_without_reannouncing_processed_regions(self):
+        rows = [self.row("east"), self.row("west")]
+        self.store(rows, self.cfg)
+        second = dict(self.cfg, notifications={"topic_id": "second", "region": "east"})
+        pilot.record_region_alerts(self.db, [rows[1]], second, self.principal)
+        # Reopen the same persisted state, as a new process would after an interruption.
+        other = pilot.database(self.directory)
+        try:
+            pilot.record_region_alerts(other, [rows[1]], second, self.principal)
+            pilot.record_region_alerts(other, [rows[0]], second, self.principal)
+        finally:
+            other.close()
+        self.store(rows, second)
+        self.assertEqual(self.db.execute("SELECT topic, COUNT(*) FROM events GROUP BY topic").fetchall(),
+                         [(None, 2), ("second", 2)])
 
 
 if __name__ == "__main__":

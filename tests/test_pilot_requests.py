@@ -57,6 +57,17 @@ class RequestTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             requests._request(self.db, self.args, self.loaded, reader)
 
+    def test_live_region_subscription_count_uses_iam_pagination(self):
+        name = "subscribed-region-count"
+        obs = dict(self.obs, service="regions", limit=name, region="GLOBAL", scope_type="GLOBAL", scope=self.tenant)
+        self.definition.service_name, self.definition.name, self.definition.scope_type = "regions", name, "GLOBAL"
+        self.definition.is_resource_availability_supported = False
+        self.maximum.name, self.maximum.scope_type = name, "GLOBAL"
+        with patch("pilot_collect.oci.identity.IdentityClient") as factory, patch("pilot_collect._all_pages") as pages:
+            pages.return_value = [NS(region_name="a", status="READY"), NS(region_name="b", status="READY")]
+            self.assertEqual(requests._live(self.limits, obs, self.loaded[1]), (100, 2, None))
+            pages.assert_called_once_with(factory.return_value.list_region_subscriptions, self.tenant)
+
     def list_remote(self, ours=False, page_two=False):
         summary = NS(id=self.remote.id, compartment_id=self.tenant, subscription_id=None, lifecycle_state="IN_PROGRESS",
                      display_name=f"Limit increase {self.ident}" if ours else "Another operator's request",
@@ -100,6 +111,19 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT state,remote_id FROM increase_drafts").fetchone(), ("submitted", "fake-request"))
         self.run_flow([])  # Existing draft can only be polled.
         self.client.create_limits_increase_request.assert_called_once()
+
+    def test_documented_fixed_limit_blocks_both_new_drafts_and_legacy_submissions(self):
+        basic = dict(self.obs, service="container-engine", limit="cluster-count", eligible=True)
+        with self.assertRaisesRegex(ValueError, "basic Kubernetes clusters"):
+            requests.save_draft(self.db, basic, 160, "Capacity")
+        with patch.dict(requests.FIXED_LIMITS, clear=True):
+            self.args.draft_id = self.ident = requests.save_draft(self.db, basic, 160, "Existing draft")
+        with self.assertRaisesRegex(ValueError, "basic Kubernetes clusters"):
+            self.run_flow()
+        self.limits.get_resource_availability.assert_not_called()
+        self.client.create_limits_increase_request.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT state,remote_id FROM increase_drafts WHERE id=?",
+                                         (self.ident,)).fetchone(), ("draft", None))
 
     def test_collector_to_draft_contract_for_each_geographic_scope(self):
         # Import the collector in an offline process without requiring an OCI install.

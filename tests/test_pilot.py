@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import pilot
+import pilot_requests
 
 
 class PilotTest(unittest.TestCase):
@@ -76,6 +77,83 @@ class PilotTest(unittest.TestCase):
         self.assertEqual(pilot.classify(dict(self.row, used=10, maximum=11),
             dict(rule, warn_percent=95, critical_percent=99, warn_remaining=1))[0], "Warning")
         self.assertEqual(pilot.classify(dict(self.row, status="partial"), rule)[0], "Coverage")
+
+    def test_only_documented_resource_limits_leave_the_alert_queue(self):
+        cases = [
+            ("vcn", "internet-gateway-count", "inventory", False, "Fixed"),
+            ("vcn", "nat-gateway-count", "inventory", False, "Critical"),
+            ("container-engine", "cluster-count", "service_limit", True, "Fixed"),
+            ("container-engine", "enhanced-cluster-count", "service_limit", True, "Critical"),
+            ("identity", "policy-statements-per-compartment-chain-count", "inventory", False, "Fixed"),
+            ("identity", "policy-statements-per-compartment-hierarchy", "inventory", False, "Fixed"),
+            ("vcn", "internet-gateway-count", "compartment_quota", False, "Critical"),
+            ("another-service", "cluster-count", "service_limit", False, "Critical"),
+        ]
+        rows = [dict(self.row, service=service, limit=limit, kind=kind, eligible=eligible,
+                     status="partial" if kind == "inventory" else "measured",
+                     lower_bound=kind == "inventory", used=1, maximum=1)
+                for service, limit, kind, eligible, _ in cases]
+        self.store(*rows)
+        by_id = {i: json.loads(raw) for i, raw in self.db.execute("SELECT id,data FROM observations")}
+        alerted = {i for i, in self.db.execute("SELECT id FROM events")}
+        for row, case in zip(rows, cases):
+            with self.subTest(case=case):
+                identifier = pilot.row_id(row)
+                result = by_id[identifier]
+                fixed = case[-1] == "Fixed"
+                self.assertEqual(result["level"], case[-1])
+                self.assertEqual(bool(result.get("fixed_limit")), fixed)
+                self.assertEqual(result["eligible"], row["eligible"] and not fixed)
+                self.assertEqual(identifier in alerted, not fixed)
+
+    def test_saved_legacy_dashboard_renders_fixed_limits_without_changing_history_or_rows(self):
+        fixed = dict(self.row, service="container-engine", limit="cluster-count", used=99)
+        self.cfg["notifications"] = {"topic_id": "topic", "region": "example"}
+        with patch.dict(pilot_requests.FIXED_LIMITS, clear=True):
+            self.store(fixed)
+        changes = self.db.total_changes
+        stored, = self.db.execute("SELECT data FROM observations").fetchone()
+        self.assertEqual(json.loads(stored)["level"], "Critical")
+        self.assertNotIn("fixed_limit", json.loads(stored))
+        html = pilot.dashboard(self.db, self.directory).read_text()
+        snapshot = json.loads(re.search(r'<script type="application/json" id="snapshot">(.*?)</script>', html, re.S)[1])
+        row, = snapshot["rows"]
+        self.assertEqual((row["level"], row["percent"], row["remaining"], row["eligible"]), ("Fixed", 99, 1, False))
+        self.assertTrue(row["fixed_limit_note"])
+        self.assertTrue(row["fixed_limit_url"].startswith("https://docs.oracle.com/"))
+        self.assertEqual([event["level"] for event in snapshot["events"]], ["Critical"])
+        self.assertEqual(self.db.total_changes, changes)
+        self.assertEqual(self.db.execute("SELECT data FROM observations").fetchone(), (stored,))
+
+    def test_legacy_pending_fixed_alerts_are_suppressed_without_erasing_other_events(self):
+        fixed = dict(self.row, service="vcn", limit="internet-gateway-count", kind="inventory",
+                     eligible=False, lower_bound=True, status="partial", used=1, maximum=1)
+        nat = dict(fixed, limit="nat-gateway-count")
+        self.cfg["notifications"] = {"topic_id": "topic", "region": "example"}
+        with patch.dict(pilot_requests.FIXED_LIMITS, clear=True):
+            self.store(fixed, nat)
+        with patch("oci.ons.NotificationDataPlaneClient") as factory:
+            pilot.publish_pending(self.db, self.cfg, {}, None)
+            self.store(fixed, nat)
+            pilot.publish_pending(self.db, self.cfg, {}, None)
+            send = factory.return_value.publish_message
+            send.assert_called_once()
+            self.assertIn("nat-gateway-count", send.call_args.args[1].body)
+        self.assertEqual(self.events(), [("Critical",), ("Critical",)])
+        self.assertEqual(self.db.execute("SELECT id,topic,sent IS NOT NULL FROM events ORDER BY seq").fetchall(),
+                         [(pilot.row_id(fixed), None, 0), (pilot.row_id(nat), "topic", 1)])
+
+    def test_scan_suppresses_old_pending_fixed_event_before_removing_observation(self):
+        fixed = dict(self.row, service="container-engine", limit="cluster-count", used=99)
+        self.cfg["notifications"] = {"topic_id": "topic", "region": "example"}
+        with patch.dict(pilot_requests.FIXED_LIMITS, clear=True):
+            self.store(fixed)
+        self.store()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM observations").fetchone(), (0,))
+        with patch("oci.ons.NotificationDataPlaneClient") as factory:
+            pilot.publish_pending(self.db, self.cfg, {}, None)
+            factory.return_value.publish_message.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT level,topic,sent FROM events").fetchall(), [("Critical", None, None)])
 
     def test_lost_service_preserves_gap_without_republishing_old_usage(self):
         self.store(self.row)

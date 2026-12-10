@@ -20,6 +20,27 @@ RECOVERY_GRACE = timedelta(minutes=15)
 _MEMORY_DISPATCH = threading.Lock()
 SCOPE_FIELDS = ("tenancy", "service", "limit", "region", "scope", "scope_type", "availability_domain", "subscription")
 
+# Exact service/limit pairs for ceilings Oracle explicitly documents as fixed.
+# Missing approval metadata and service defaults alone do not establish this.
+IAM_HIERARCHY = ("Oracle sets a hard limit of 500 policy statements per compartment hierarchy.",
+                 "https://docs.oracle.com/en-us/iaas/Content/Identity/policymgmt/policy-limits-compartment-hierarchy.htm")
+FIXED_LIMITS = {
+    ("vcn", "internet-gateway-count"): (
+        "A VCN can have one internet gateway. Its public subnets can share it.",
+        "https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/managingIGs.htm"),
+    ("container-engine", "cluster-count"): (
+        "Oracle fixes the regional count of basic Kubernetes clusters. Enhanced clusters have a separate allowance.",
+        "https://docs.oracle.com/en-us/iaas/Content/General/service-limits/default.htm#Container_Engine_for_Kubernetes_Limits"),
+    ("identity", "policy-statements-per-compartment-chain-count"): IAM_HIERARCHY,
+    ("identity", "policy-statements-per-compartment-hierarchy"): IAM_HIERARCHY,
+}
+
+
+def fixed_limit_info(row):
+    if row.get("kind") in ("compartment_quota", "coverage"):
+        return None
+    return FIXED_LIMITS.get((row.get("service"), row.get("limit")))
+
 
 def _json(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False)
@@ -46,6 +67,8 @@ def _number(value):
 
 
 def _check_observation(obs):
+    if info := fixed_limit_info(obs):
+        raise ValueError(info[0])
     if obs.get("kind") != "service_limit" or obs.get("status") != "measured" or obs.get("eligible") is not True:
         raise ValueError("Choose a measured service limit eligible for an increase.")
     if not _number(obs.get("maximum")) or not _number(obs.get("used")):
@@ -134,8 +157,8 @@ def _live(limits, obs, config):
         used = getattr(a, "used", None)
     if used is None and obs["scope_type"] == "GLOBAL" and not sub and (
             service, name) == ("regions", "subscribed-region-count"):
-        from pilot_collect import _inventory
-        used, _, _ = _inventory(config, None, obs)
+        from pilot_collect import _all_pages, _inventory
+        used, _, _ = _inventory(config, None, obs, _all_pages)
     if not _number(used):
         raise ValueError("OCI did not return a current usage measurement. " + MANUAL)
     quota = getattr(a, "effective_quota_value", None)
@@ -303,6 +326,8 @@ def _request(conn, args, loaded, reader):
     if status_only:
         print(_json({"draft": ident, "state": state}))
         return
+    if info := fixed_limit_info(obs):
+        raise ValueError(info[0])
     if request:
         raise ValueError(f"An open request already covers this limit: {request.id}")
     if not sys.stdin.isatty() and reader is input:

@@ -40,7 +40,9 @@ Warnings start at **80%** and critical alerts at **90%**. Copy [pilot.example.js
 .venv/bin/python pilot.py --config pilot.local.json scan
 ```
 
-Each scan records threshold transitions in **Alert history**. For recurring delivery, schedule the scan with cron. Set `notifications.topic_id` and `notifications.region` for an OCI Notifications topic with a confirmed subscription and give the scanning identity permission to publish.
+For recurring delivery, schedule the scan with cron. Set `notifications.topic_id` and `notifications.region` for a topic with a confirmed subscription and grant the scanning identity permission to publish. Each completed region sends its threshold changes, even while an earlier region is still on screen. Tenancy-wide limits and inventory results that another region could supersede are evaluated at the end. The dashboard updates after the full scan. Pending messages are retried.
+
+The dashboard hides documented fixed ceilings from the default inventory and alerts. Select **State → Fixed limits only** to inspect them, or **All states (include fixed)** to see every row. For example, a VCN can have one internet gateway; additional NAT gateways can be requested. To silence an adjustable limit your team prefers to leave alone, add a rule such as `{"service":"vcn","limit":"nat-gateway-count","enabled":false}`. [Oracle gateway limits](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/default.htm#networking_limits)
 
 Visible inventory can prove that a threshold has been crossed. For example, a visible stream with six days of retention uses at least 85.7% of a seven-day ceiling. Below-threshold partial readings and unknown usage appear under **Coverage gaps**. Enable `complete_inventory` only with verified full regional inventory visibility. OCIR has a separate `ocir.complete_regional_inventory` setting and needs verified allowances for percentage alerts.
 

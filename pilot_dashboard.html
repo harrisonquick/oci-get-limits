@@ -702,7 +702,7 @@
     const ceilingText = r => r.maximum_display || quantity(r.maximum, r.unit);
     const remainingText = r => quantity(r.remaining, r.unit, r.lower_bound ? '≤ ' : '');
     const date = x => new Date(x).toLocaleString();
-    const rank = ['Critical', 'Warning', 'Coverage', 'Healthy', 'No allocation', 'Muted'];
+    const rank = ['Critical', 'Warning', 'Coverage', 'Healthy', 'No allocation', 'Muted', 'Fixed'];
     const rows = data.rows.sort((a, b) => rank.indexOf(a.level) - rank.indexOf(b.level) || (b.percent ?? -1) -
       (a.percent ?? -1) || a.service.localeCompare(b.service) || a.limit.localeCompare(b.limit));
     get('scanTime').textContent = 'Scanned ' + date(data.scan.time);
@@ -730,9 +730,11 @@
     }
     choices('service', 'All services', [...new Set(rows.map(r => r.service))].sort());
     choices('region', 'All regions', [...new Set(rows.map(r => r.region))].sort());
-    choices('state', 'All states', rank);
+    choices('state', 'Hide fixed limits', rank.filter(level => level !== 'Fixed'));
+    get('state').add(new Option('Fixed limits only', 'Fixed'));
+    get('state').add(new Option('All states (include fixed)', 'all'));
     const cards = [
-      ['', 'Observations', rows.length],
+      ['', 'Observations (excluding fixed)', rows.filter(r => !r.fixed_limit).length],
       ['Critical', 'Critical', rows.filter(r => r.level === 'Critical').length],
       ['Warning', 'Warning', rows.filter(r => r.level === 'Warning').length],
       ['Coverage', 'Coverage gaps', rows.filter(r => r.level === 'Coverage').length]
@@ -791,11 +793,19 @@
           ['Ceiling', ceilingText(r)],
           ['Ceiling source', r.maximum_source],
           ['Headroom', remainingText(r)],
+          ['Fixed limit', r.fixed_limit_note],
           ['Notes', r.note],
           ['Observation ID', r.id]
         ]) fact(label, value);
       fact('Last measurement', r.last_measured_at || r.sample_at);
-      if (r.policy) {
+      if (r.fixed_limit && r.fixed_limit_url?.startsWith('https://docs.oracle.com/')) {
+        const source = el('a', 'Oracle service documentation');
+        source.href = r.fixed_limit_url;
+        const link = el('dd');
+        link.append(source);
+        get('facts').append(el('dt', 'Reference'), link);
+      }
+      if (r.policy && !r.fixed_limit) {
         fact('Percent thresholds', r.policy.warn_percent + '% warning / ' + r.policy.critical_percent +
           '% critical');
         if (r.policy.warn_remaining != null || r.policy.critical_remaining != null) fact(
@@ -835,7 +845,7 @@
       const matches = rows.filter(r => (!q || [r.service, r.limit, r.region, r.scope, r.scope_label, r.family, r.kind, r.source,
         r.id
       ].filter(Boolean).join(' ').toLowerCase().includes(q)) && (!service || service === r.service) && (!
-        reg || reg === r.region) && (!state || state === r.level) && (!watch || r.family));
+        reg || reg === r.region) && (state === 'all' || (state ? state === r.level : !r.fixed_limit)) && (!watch || r.family));
       const body = get('rows');
       body.replaceChildren();
       const start = page * pageSize;
