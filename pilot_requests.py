@@ -35,6 +35,12 @@ FIXED_LIMITS = {
     ("identity", "policy-statements-per-compartment-hierarchy"): IAM_HIERARCHY,
 }
 
+# Oracle documents an increase for NAT gateways per VCN even when the scanner
+# can only observe that limit through VCN inventory.
+MANUAL_REQUEST_URLS = {
+    ("vcn", "nat-gateway-count"): "https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/NATgateway.htm",
+}
+
 
 def fixed_limit_info(row):
     if row.get("kind") in ("compartment_quota", "coverage"):
@@ -89,6 +95,39 @@ def _check_observation(obs):
         raise ValueError("Use the subscription's multicloud request workflow.")
 
 
+def _request_region(obs):
+    return obs.get("api_region") if obs["scope_type"] == "GLOBAL" else obs.get("region")
+
+
+def _supports_submission(obs, region_realms):
+    return obs["tenancy"].startswith("ocid1.tenancy.oc1.") and region_realms.get(_request_region(obs)) == "oc1"
+
+
+def _lower_quota(quota, maximum):
+    return _number(quota) and quota < maximum
+
+
+def request_path(obs):
+    """Classify the saved evidence; IAM and current OCI values are checked at submission."""
+    if fixed_limit_info(obs):
+        return "fixed"
+    manual = (obs.get("kind") in ("service_limit", "inventory")
+              and (obs.get("service"), obs.get("limit")) in MANUAL_REQUEST_URLS)
+    fallback = "manual" if manual else "unavailable"
+    try:
+        _check_observation(obs)
+    except ValueError:
+        return fallback
+    if obs["tenancy"] == "demo" or _lower_quota(obs.get("effective_quota_value"), obs["maximum"]):
+        return fallback
+    try:
+        from oci.regions import REGION_REALMS
+    except ModuleNotFoundError:
+        # A saved live scan may be opened by a Python installation without the OCI SDK.
+        return "pilot" if obs.get("request_path") == "pilot" and obs["tenancy"].startswith("ocid1.tenancy.oc1.") else fallback
+    return "pilot" if _supports_submission(obs, REGION_REALMS) else fallback
+
+
 def save_draft(conn, observation, requested_total, reason):
     """Return an immutable draft ID. Creating a draft only changes the local database."""
     _check_observation(observation)
@@ -127,8 +166,8 @@ def _clients(loaded, obs):
     tenant = obs["tenancy"]
     if config.get("tenancy") != tenant or not config.get("user") or signer is not None:
         raise ValueError("Select a user API-key profile for the observed tenancy.")
-    region = obs.get("api_region") if obs["scope_type"] == "GLOBAL" else obs["region"]
-    if not tenant.startswith("ocid1.tenancy.oc1.") or oci.regions.REGION_REALMS.get(region) != "oc1":
+    region = _request_region(obs)
+    if not _supports_submission(obs, oci.regions.REGION_REALMS):
         raise ValueError(f"Submission requires a recognized OC1 commercial region. {MANUAL} US government guidance: {GOV}")
     scoped = dict(config, region=region)
     return (oci, oci.limits.LimitsClient(scoped),
@@ -335,7 +374,7 @@ def _request(conn, args, loaded, reader):
     maximum, used, quota = _live(limits, obs, scoped_config)
     if maximum != obs["maximum"]:
         raise ValueError("The service limit changed. Scan again and review a fresh draft.")
-    if quota is not None and quota < maximum:
+    if _lower_quota(quota, maximum):
         raise ValueError("A lower compartment quota applies. Review it with the tenancy administrator.")
     answers = _answers(client, obs, reader)
     print(_json({"draft": ident, "submitter": user, "scope": obs, "live_usage": used, "current_limit": maximum,

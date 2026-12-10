@@ -34,9 +34,9 @@ After a 429, workers for the affected endpoint honor `Retry-After`, back off wit
 
 ## Configure alerts
 
-Warnings start at **80%** and critical alerts at **90%**. Copy [pilot.example.json](pilot.example.json) to `pilot.local.json` to override thresholds by service, limit or region. For example, `"warn_remaining": 16` alerts when 16 or fewer E5 cores remain.
+Warnings start at **80%** and critical alerts at **90%**. Copy [pilot.example.json](pilot.example.json) to `pilot.local.json` to override thresholds by service, limit or region. For example, `"warn_remaining": 16` alerts when 16 or fewer E5 cores remain. To silence a particular limit, add a rule such as `{"service":"vcn","limit":"nat-gateway-count","enabled":false}`.
 
-The dashboard hides documented fixed ceilings from the default inventory and alerts. Select **State → Fixed limits only** to inspect them, or **All states (include fixed)** to see every row. For example, a VCN can have one internet gateway; additional NAT gateways can be requested. To silence an adjustable limit your team prefers to leave alone, add a rule such as `{"service":"vcn","limit":"nat-gateway-count","enabled":false}`. [Oracle gateway limits](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/default.htm#networking_limits)
+Select **Increase request method → Submittable via pilot.py** to see measured limits eligible for a human-approved request through the scanner. **Manual increase available** shows documented alternatives, including additional NAT gateways per VCN. The selector applies to the inventory, summary counts and alert history. Fixed ceilings such as one internet gateway per VCN are hidden by default. Select **State → Fixed limits only** to inspect them. [Oracle NAT gateway guidance](https://docs.oracle.com/en-us/iaas/Content/Network/Tasks/NATgateway.htm) · [Oracle gateway limits](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/default.htm#networking_limits)
 
 Visible inventory can prove that a threshold has been crossed. For example, a visible stream with six days of retention uses at least 85.7% of a seven-day ceiling. Below-threshold partial readings and unknown usage appear under **Coverage gaps**. Enable `complete_inventory` only with verified full regional inventory visibility. OCIR has a separate `ocir.complete_regional_inventory` setting and needs verified allowances for percentage alerts.
 
@@ -63,10 +63,13 @@ One OCI Notifications topic can send subscribers a single digest of **Warning**,
      "notifications": {
        "topic_id": "REPLACE_WITH_YOUR_TOPIC_OCID",
        "region": "us-ashburn-1",
-       "delivery_mode": "per_scan"
+       "delivery_mode": "per_scan",
+       "requestable_only": false
      }
    }
    ```
+
+   Set `requestable_only` to `true` for a digest containing only changes that qualify for submission through `pilot.py`. If every change is excluded, the scanner sends no email. The default (`false`) includes manual-request alerts and labels them. The dashboard selector only changes the local view.
 
 5. **Run the live scan.** With `per_scan`, the scanner publishes one digest when a scan finishes and there are new or previously undelivered changes. An unchanged scan with nothing pending sends no email. Open **Alert history** in the dashboard for individual changes. To receive individual alerts as regions finish, set `delivery_mode` to `per_region` (the default when omitted).
 

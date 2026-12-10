@@ -17,7 +17,7 @@ import sys
 import tempfile
 import threading
 import time
-from pilot_requests import fixed_limit_info
+from pilot_requests import MANUAL_REQUEST_URLS, fixed_limit_info, request_path
 
 BASE = Path(__file__).resolve().parent
 DEFAULT_DIR = Path.home() / ".local/state/oci-limit-pilot"
@@ -123,12 +123,16 @@ def settings(path=None):
                                   or not isinstance(draft["reason"], str) or not draft["reason"].strip()):
             raise ValueError("A rule draft needs a positive integer total and a business reason")
     notifications = cfg.get("notifications", {})
-    if not isinstance(notifications, dict) or set(notifications) - {"topic_id", "region", "delivery_mode"}:
-        raise ValueError("notifications accepts topic_id, region and optional delivery_mode")
+    if not isinstance(notifications, dict) or set(notifications) - {"topic_id", "region", "delivery_mode", "requestable_only"}:
+        raise ValueError("notifications accepts topic_id, region, delivery_mode and requestable_only")
     if notifications and not all(isinstance(notifications.get(k), str) and notifications[k].strip() for k in ("topic_id", "region")):
         raise ValueError("Configure both the existing Notifications topic_id and its region")
     if notifications.get("delivery_mode", "per_region") not in ("per_region", "per_scan"):
         raise ValueError("notifications.delivery_mode must be per_region or per_scan")
+    if type(notifications.get("requestable_only", False)) is not bool:
+        raise ValueError("notifications.requestable_only must be a boolean")
+    if notifications.get("requestable_only") and notifications.get("delivery_mode") != "per_scan":
+        raise ValueError("notifications.requestable_only requires per_scan delivery_mode")
     hours = cfg.get("stale_after_hours", 24)
     if not finite(hours) or hours <= 0:
         raise ValueError("stale_after_hours must be positive")
@@ -266,9 +270,38 @@ def database(directory):
         CREATE TABLE IF NOT EXISTS topic_refresh (id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS events (
             seq INTEGER PRIMARY KEY, id TEXT NOT NULL, happened TEXT NOT NULL, level TEXT NOT NULL,
-            body TEXT NOT NULL, topic TEXT, topic_region TEXT, sent TEXT
+            body TEXT NOT NULL, topic TEXT, topic_region TEXT, sent TEXT, request_path TEXT
         );
     """)
+    if "request_path" not in {column[1] for column in conn.execute("PRAGMA table_info(events)")}:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            # Another scanner or dashboard process may have completed the migration first.
+            if "request_path" not in {column[1] for column in conn.execute("PRAGMA table_info(events)")}:
+                conn.execute("ALTER TABLE events ADD COLUMN request_path TEXT")
+                # Older scans stored a lower root quota as a separate observation.
+                # Restore that evidence before classifying the matching service limit.
+                for raw, in conn.execute("SELECT data FROM observations").fetchall():
+                    quota = json.loads(raw)
+                    if (quota.get("kind") != "compartment_quota" or quota.get("compartment") != quota.get("tenancy")
+                            or not finite(quota.get("maximum")) or not quota.get("observed_at")):
+                        continue
+                    key = row_id(dict(quota, kind="service_limit"))
+                    saved = conn.execute("SELECT data FROM observations WHERE id=?", (key,)).fetchone()
+                    if saved:
+                        native = json.loads(saved[0])
+                        if native.get("kind") == "service_limit" and native.get("observed_at") == quota["observed_at"]:
+                            native["effective_quota_value"] = quota["maximum"]
+                            conn.execute("UPDATE observations SET data=? WHERE id=?", (json.dumps(native), key))
+                legacy = conn.execute("""SELECT e.seq,e.happened,e.level,o.data
+                    FROM events e JOIN observations o ON o.id=e.id""")
+                updates = []
+                for seq, happened, level, raw in legacy:
+                    row = json.loads(raw)
+                    observed_level = "Healthy" if level == "Recovered" else level
+                    if row.get("observed_at") == happened and row.get("level") == observed_level:
+                        updates.append((request_path(row), seq))
+                conn.executemany("UPDATE events SET request_path=? WHERE seq=?", updates)
     return conn
 
 
@@ -312,6 +345,7 @@ def evaluated_row(item, cfg, now):
     level, percent, remaining = classify(row, policy)
     row.update(id=row_id(row), level=level, percent=percent, remaining=remaining, policy=policy,
                family=family(row), observed_at=now)
+    row["request_path"] = request_path(row)
     return row
 
 
@@ -343,8 +377,10 @@ def record_transition(conn, row, topic):
                 f"Observed: {at_least}{quantity(row['used'], unit)} of {quantity(row['maximum'], unit)}{ratio}. "
                 f"Headroom {at_most}{quantity(remaining, unit)}.\n"
                 f"Source: {row['source']}{ceiling_source}\nAt: {now}\nObservation: {identifier}")
-        conn.execute("INSERT INTO events(id,happened,level,body,topic,topic_region) VALUES (?,?,?,?,?,?)",
-                     (identifier, now, title, body, topic.get("topic_id"), topic.get("region")))
+        path = row["request_path"]
+        destination = {} if topic.get("requestable_only") and path != "pilot" else topic
+        conn.execute("INSERT INTO events(id,happened,level,body,topic,topic_region,request_path) VALUES (?,?,?,?,?,?,?)",
+                     (identifier, now, title, body, destination.get("topic_id"), destination.get("region"), path))
     if level != old:
         conn.execute("INSERT OR REPLACE INTO levels VALUES (?,?)", (identifier, level))
     if refresh:
@@ -395,6 +431,7 @@ def store_scan(conn, observations, cfg, principal, regions, now):
                     continue
                 old_row.update(status="stale", level="Coverage", eligible=False, used=None, maximum=None,
                                percent=None, remaining=None, note="Regional lookup failed. See the last measurement time.")
+                old_row["request_path"] = request_path(old_row)
                 conn.execute("INSERT INTO observations VALUES (?,?)", (identifier, json.dumps(old_row)))
         conn.execute("DELETE FROM levels WHERE id NOT IN (SELECT id FROM observations)")
         put_meta(conn, "scope", scope)
@@ -402,12 +439,13 @@ def store_scan(conn, observations, cfg, principal, regions, now):
         put_meta(conn, "scan", {"time": now, "regions": regions, "stale_after_hours": cfg["stale_after_hours"]})
 
 
-def digest_body(pending):
+def digest_body(pending, *, requestable_only=False):
     levels = ("Critical", "Warning", "Recovered")
     totals = Counter()
     by_region = defaultdict(Counter)
     examples = defaultdict(list)
-    for _, level, body in pending:
+    for event in pending:
+        _, level, body = event[:3]
         # Use the recorded scope, even if a later scan no longer observes this limit.
         heading, _, rest = body.partition("\n")
         scope = rest.partition("\n")[0]
@@ -417,12 +455,16 @@ def digest_body(pending):
         by_region[region][level] += 1
         if len(examples[level]) < 6:
             limit_name = heading.partition(" | ")[2]
-            examples[level].append(f"{level} | {region[:64]} | {limit_name[:120]}")
+            manual = " | Increase can be requested manually" if len(event) > 3 and event[3] == "manual" else ""
+            examples[level].append(f"{level} | {region[:64]} | {limit_name[:120]}{manual}")
 
     def counts(group):
         return ", ".join(f"{group[level]} {level}" for level in levels if group[level])
 
-    lines = [f"OCI service limit alert changes ({len(pending)} total)", counts(totals), "", "By region"]
+    lines = [f"OCI service limit alert changes ({len(pending)} total)", counts(totals)]
+    if requestable_only:
+        lines.append("Showing only limits eligible for an increase request through pilot.py.")
+    lines.extend(["", "By region"])
     # Bound both line count and label length to stay below the 64 KiB ONS message limit in UTF-8.
     regions = sorted(by_region)
     for region in regions[:64]:
@@ -441,7 +483,13 @@ def publish_pending(conn, cfg, config, signer):
         return
     with conn:
         suppress_pending_fixed(conn)
-    pending = conn.execute("SELECT seq,level,body FROM events WHERE topic=? AND topic_region=? AND sent IS NULL ORDER BY seq",
+        if topic.get("requestable_only"):
+            # A retry may include older events queued before the filter was enabled.
+            # Keep excluded events in local history, including legacy alerts with unknown eligibility.
+            conn.execute("""UPDATE events SET topic=NULL,topic_region=NULL WHERE topic=? AND topic_region=?
+                            AND sent IS NULL AND request_path IS NOT 'pilot'""", (topic["topic_id"], topic["region"]))
+    pending = conn.execute("""SELECT seq,level,body,request_path FROM events
+                              WHERE topic=? AND topic_region=? AND sent IS NULL ORDER BY seq""",
                            (topic["topic_id"], topic["region"])).fetchall()
     if not pending:
         return
@@ -449,13 +497,16 @@ def publish_pending(conn, cfg, config, signer):
     auth_kwargs = {"signer": signer} if signer is not None else {}
     client = oci.ons.NotificationDataPlaneClient(dict(config, region=topic["region"]), **auth_kwargs)
     if topic.get("delivery_mode") == "per_scan":
-        message = oci.ons.models.MessageDetails(title="OCI limits | Scan digest", body=digest_body(pending))
+        body = digest_body(pending, requestable_only=topic.get("requestable_only", False))
+        message = oci.ons.models.MessageDetails(title="OCI limits | Scan digest", body=body)
         client.publish_message(topic["topic_id"], message, retry_strategy=oci.retry.NoneRetryStrategy())
         with conn:
             delivered = utc_now()
-            conn.executemany("UPDATE events SET sent=? WHERE seq=?", ((delivered, seq) for seq, _, _ in pending))
+            conn.executemany("UPDATE events SET sent=? WHERE seq=?", ((delivered, event[0]) for event in pending))
         return
-    for seq, level, body in pending:
+    for seq, level, body, path in pending:
+        if path == "manual":
+            body += "\nIncrease can be requested manually."
         message = oci.ons.models.MessageDetails(title=f"OCI limits | {level}", body=f"{body}\nEvent: {seq}")
         client.publish_message(topic["topic_id"], message)
         with conn:
@@ -479,8 +530,11 @@ def render_snapshot(conn, directory):
         if fixed_limit_info(row):
             annotate_fixed(row)
             row["level"], row["percent"], row["remaining"] = classify(row, row.get("policy") or DEFAULT_POLICY)
-    events = [dict(zip(("id", "time", "level", "body", "delivery"), r)) for r in conn.execute("""
-        SELECT id,happened,level,body,CASE WHEN sent IS NOT NULL THEN 'Published'
+        row["request_path"] = request_path(row)
+        if row["request_path"] == "manual":
+            row["manual_request_url"] = MANUAL_REQUEST_URLS[row["service"], row["limit"]]
+    events = [dict(zip(("id", "time", "level", "body", "request_path", "delivery"), r)) for r in conn.execute("""
+        SELECT id,happened,level,body,request_path,CASE WHEN sent IS NOT NULL THEN 'Published'
         WHEN topic IS NOT NULL THEN 'Pending' ELSE 'Local' END FROM events ORDER BY seq DESC LIMIT 200""")]
     requests = []
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='increase_drafts'").fetchone():
@@ -556,6 +610,10 @@ def demo_rows():
            "region": "us-ashburn-1", "api_region": "us-ashburn-1", "scope": "PER_VCN", "scope_type": "PER_VCN",
            "scope_label": "Peak per VCN", "kind": "inventory", "used": 1, "maximum": 1,
            "status": "measured", "source": "Synthetic sample of VCN inventory", "eligible": False}
+    yield {"tenancy": "demo", "compartment": "demo", "service": "vcn", "limit": "nat-gateway-count",
+           "region": "us-ashburn-1", "api_region": "us-ashburn-1", "scope": "PER_VCN", "scope_type": "PER_VCN",
+           "scope_label": "Peak per VCN", "kind": "inventory", "used": 1, "maximum": 1, "lower_bound": True,
+           "status": "partial", "source": "Synthetic sample of VCN inventory", "eligible": False}
     yield {"tenancy": "demo", "compartment": "demo", "service": "streaming", "limit": "message-retention",
            "region": "us-ashburn-1", "api_region": "us-ashburn-1", "scope": "PER_STREAM",
            "scope_type": "PER_STREAM", "scope_label": "Peak across visible streams", "kind": "functional_limit",

@@ -108,8 +108,23 @@
       color: var(--muted)
     }
 
-    .sub {
+    .overview {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
       margin-bottom: 18px
+    }
+
+    .overview label {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      color: var(--muted);
+      font-size: .86rem;
+      font-weight: 600
     }
 
     .banner {
@@ -233,6 +248,7 @@
       min-width: 180px
     }
 
+    .overview select,
     .filterbar select,
     .filterbar input,
     .ghost {
@@ -591,7 +607,16 @@
   </header>
   <main>
     <h1>Service limits</h1>
-    <p class="sub" id="overviewText"></p>
+    <div class="overview">
+      <p class="sub" id="overviewText"></p>
+      <label>Increase request method
+        <select id="requestPath" aria-controls="cards inventory history">
+          <option value="">All limits</option>
+          <option value="pilot">Submittable via pilot.py</option>
+          <option value="manual">Manual increase available</option>
+        </select>
+      </label>
+    </div>
     <div class="banner" hidden id="freshness" role="status"></div>
     <div class="summary" id="cards"></div>
     <nav aria-label="Dashboard views"><button id="showInventory" aria-pressed="true">Limit
@@ -705,6 +730,13 @@
     const rank = ['Critical', 'Warning', 'Coverage', 'Healthy', 'No allocation', 'Muted', 'Fixed'];
     const rows = data.rows.sort((a, b) => rank.indexOf(a.level) - rank.indexOf(b.level) || (b.percent ?? -1) -
       (a.percent ?? -1) || a.service.localeCompare(b.service) || a.limit.localeCompare(b.limit));
+    const requestLabels = {
+      pilot: 'Submittable via pilot.py',
+      manual: 'Manual increase available',
+      fixed: 'Fixed limit',
+      unavailable: 'Submission unavailable for this observation'
+    };
+    let scopedRows = rows;
     get('scanTime').textContent = 'Scanned ' + date(data.scan.time);
     get('overviewText').textContent = (data.principal.tenancy === 'demo' ? 'Synthetic preview · ' : '') + data
       .scan.regions.length + ' scanned region' + (data.scan.regions.length === 1 ? '' : 's') + ' · ' +
@@ -734,10 +766,10 @@
     get('state').add(new Option('Fixed limits only', 'Fixed'));
     get('state').add(new Option('All states (include fixed)', 'all'));
     const cards = [
-      ['', 'Observations (excluding fixed)', rows.filter(r => !r.fixed_limit).length],
-      ['Critical', 'Critical', rows.filter(r => r.level === 'Critical').length],
-      ['Warning', 'Warning', rows.filter(r => r.level === 'Warning').length],
-      ['Coverage', 'Coverage gaps', rows.filter(r => r.level === 'Coverage').length]
+      ['', 'Observations (excluding fixed)'],
+      ['Critical', 'Critical'],
+      ['Warning', 'Warning'],
+      ['Coverage', 'Coverage gaps']
     ];
 
     function view(history, requests = false) {
@@ -748,10 +780,10 @@
       get('showInventory').setAttribute('aria-pressed', String(!history && !requests));
       get('showEvents').setAttribute('aria-pressed', String(history));
     }
-    cards.forEach(([filter, label, count]) => {
+    cards.forEach(([filter, label]) => {
       const b = el('button', undefined, 'card');
       b.dataset.filter = filter;
-      b.append(el('span', label), el('strong', num(count)));
+      b.append(el('span', label), el('strong'));
       b.onclick = () => {
         resetFilters();
         get('state').value = filter;
@@ -784,6 +816,7 @@
       get('commands').replaceChildren();
       for (const [label, value] of [
           ['State', r.level + ' · ' + r.status],
+          ['Increase request', requestLabels[r.request_path]],
           ['Region', r.region],
           ['Scope', r.scope_label || r.scope],
           ['Compartment', r.compartment],
@@ -798,9 +831,11 @@
           ['Observation ID', r.id]
         ]) fact(label, value);
       fact('Last measurement', r.last_measured_at || r.sample_at);
-      if (r.fixed_limit && r.fixed_limit_url?.startsWith('https://docs.oracle.com/')) {
-        const source = el('a', 'Oracle service documentation');
-        source.href = r.fixed_limit_url;
+      const manualRequest = r.request_path === 'manual';
+      const reference = manualRequest ? r.manual_request_url : r.fixed_limit_url;
+      if (reference?.startsWith('https://docs.oracle.com/')) {
+        const source = el('a', manualRequest ? 'Oracle manual increase guidance' : 'Oracle service documentation');
+        source.href = reference;
         const link = el('dd');
         link.append(source);
         get('facts').append(el('dt', 'Reference'), link);
@@ -822,8 +857,8 @@
         if (r.subscription) args.push('--subscription-id ' + shellQuote(r.subscription));
         command('Verify with your OCI CLI profile', args.join(' '));
       }
-      if (r.kind === 'service_limit' && r.eligible === true && r.status === 'measured' && data.principal
-        .tenancy !== 'demo') command('Prepare for human review', data.draft_command + ' ' + shellQuote(r.id) +
+      if (r.request_path === 'pilot' && data.principal.tenancy !== 'demo')
+        command('Prepare for human review', data.draft_command + ' ' + shellQuote(r.id) +
         ' --total NEW_TOTAL --reason "BUSINESS REASON"');
       get('detail').showModal();
     }
@@ -842,7 +877,7 @@
         reg = get('region').value,
         state = get('state').value,
         watch = get('watch').value;
-      const matches = rows.filter(r => (!q || [r.service, r.limit, r.region, r.scope, r.scope_label, r.family, r.kind, r.source,
+      const matches = scopedRows.filter(r => (!q || [r.service, r.limit, r.region, r.scope, r.scope_label, r.family, r.kind, r.source,
         r.id
       ].filter(Boolean).join(' ').toLowerCase().includes(q)) && (!service || service === r.service) && (!
         reg || reg === r.region) && (state === 'all' || (state ? state === r.level : !r.fixed_limit)) && (!watch || r.family));
@@ -860,6 +895,7 @@
         const b = el('button', r.limit, 'name link');
         b.onclick = () => detail(r);
         name.append(b, el('small', r.service + (r.kind === 'functional_limit' ? ' · Functional limit' : '')));
+        if (r.request_path === 'manual') name.append(el('small', requestLabels.manual));
         scope.append(el('span', r.region), el('small', r.scope_label || r.scope));
         usage.append(el('span', usedText(r) + ' / ' + ceilingText(r), 'number'));
         if (r.percent != null) {
@@ -893,7 +929,8 @@
     });
     get('reset').onclick = () => {
       resetFilters();
-      render();
+      get('requestPath').value = '';
+      updateRequestFilter();
     };
     get('prev').onclick = () => {
       page--;
@@ -918,18 +955,33 @@
     }
     if (!data.requests.length) emptyRow(get('drafts'), 4,
       'No drafts yet. Select an eligible measured limit to see the draft command.');
-    for (const event of data.events) {
-      const tr = el('tr'),
-        c = el('td'),
-        details = el('details');
-      details.append(el('summary', event.body.split('\n')[0].split('|').slice(1).join('|').trim() || event
-        .id), el('pre', event.body));
-      c.append(details);
-      tr.append(el('td', date(event.time)), el('td', event.level), c, el('td', event.delivery));
-      get('events').append(tr);
+    function updateRequestFilter() {
+      const path = get('requestPath').value;
+      scopedRows = path ? rows.filter(r => r.request_path === path) : rows;
+      for (const card of get('cards').children) {
+        const level = card.dataset.filter;
+        const count = scopedRows.filter(r => level ? r.level === level : !r.fixed_limit).length;
+        card.querySelector('strong').textContent = num(count);
+      }
+      const history = get('events');
+      history.replaceChildren();
+      for (const event of data.events) {
+        if (path && event.request_path !== path) continue;
+        const tr = el('tr'), c = el('td'), details = el('details');
+        const heading = event.body.split('\n')[0].split('|').slice(1).join('|').trim() || event.id;
+        details.append(el('summary', heading), el('pre', event.body));
+        c.append(details);
+        if (event.request_path === 'manual') c.append(el('small', requestLabels.manual));
+        tr.append(el('td', date(event.time)), el('td', event.level), c, el('td', event.delivery));
+        history.append(tr);
+      }
+      if (!history.children.length) emptyRow(history, 4, path ? 'No recent alerts match this request method.' :
+        'No alert transitions recorded.');
+      page = 0;
+      render();
     }
-    if (!data.events.length) emptyRow(get('events'), 4, 'No alert transitions recorded.');
-    render();
+    get('requestPath').onchange = updateRequestFilter;
+    updateRequestFilter();
 
   </script>
 </body>

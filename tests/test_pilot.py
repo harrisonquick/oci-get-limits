@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import shlex
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -192,7 +193,8 @@ class PilotTest(unittest.TestCase):
             for action in ("demo", "demo", "dashboard"):
                 self.assertEqual(pilot.main(["--state-dir", str(self.directory), action]), 0)
         self.assertTrue((self.directory / "dashboard.html").is_file())
-        self.assertEqual(len(self.events()), 5)
+        self.assertEqual(len(self.events()), 6)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events WHERE request_path='manual'").fetchone()[0], 1)
 
     def test_quick_uses_only_selected_services_and_first_region(self):
         config = {"region": "profile-region", "tenancy": "root"}
@@ -361,3 +363,86 @@ class PilotTest(unittest.TestCase):
         self.assertIn("86 other regions", body)
         self.assertIn("6 of 150", body)
         self.assertIn("Alert history", body)
+
+    def test_filter_digest_preserves_history_and_only_publishes_eligible_changes(self):
+        tenant = "ocid1.tenancy.oc1..example"
+        region = "us-ashburn-1"
+        native = dict(self.row, tenancy=tenant, compartment=tenant, region=region, scope=region, scope_type="REGION")
+        nat = dict(native, service="vcn", limit="nat-gateway-count", scope_type="PER_VCN", scope="example-vcn",
+                   kind="inventory", eligible=False, lower_bound=True, status="partial", used=1, maximum=1)
+        topic = {"topic_id": "topic", "region": region, "delivery_mode": "per_scan", "requestable_only": True}
+        self.cfg["notifications"] = topic
+        self.principal = {"tenancy": tenant, "identity": "reader"}
+        with patch("oci.ons.NotificationDataPlaneClient") as ons:
+            self.store(nat)
+            pilot.publish_pending(self.db, self.cfg, {}, None)
+            ons.assert_not_called()
+            self.store(native, nat)
+            pilot.publish_pending(self.db, self.cfg, {}, None)
+            send = ons.return_value.publish_message
+            send.assert_called_once()
+            body = send.call_args.args[1].body
+            self.assertIn(native["limit"], body)
+            self.assertNotIn("nat-gateway", body)
+            self.assertIn("1 total", body)
+            # Turning the filter off keeps a previously local event local. The next
+            # threshold transition still carries the documented manual route.
+            topic["requestable_only"] = False
+            healthy_nat = dict(nat, status="measured", lower_bound=False, used=0)
+            self.store(native, healthy_nat)
+            pilot.publish_pending(self.db, self.cfg, {}, None)
+            self.assertEqual(send.call_count, 2)
+            self.assertIn("nat-gateway-count", send.call_args.args[1].body)
+            self.assertIn("manually", send.call_args.args[1].body)
+        html = pilot.dashboard(self.db, self.directory).read_text()
+        snapshot = json.loads(re.search(r'<script type="application/json" id="snapshot">(.*?)</script>', html, re.S)[1])
+        paths = {r["limit"]:r for r in snapshot["rows"]}
+        self.assertEqual(paths[native["limit"]]["request_path"], "pilot")
+        self.assertIn("NATgateway", paths[nat["limit"]]["manual_request_url"])
+        self.assertEqual([(e["request_path"], e["delivery"]) for e in snapshot["events"]],
+                         [("manual", "Published"), ("pilot", "Published"), ("manual", "Local")])
+
+    def test_legacy_pending_digest_uses_only_event_time_evidence(self):
+        directory = self.directory / "legacy"
+        directory.mkdir()
+        tenancy = "ocid1.tenancy.oc1..example"
+        region = "us-ashburn-1"
+        observation = dict(self.row, tenancy=tenancy, compartment=tenancy, scope_type="REGION", scope=region,
+                           region=region, level="Warning", observed_at="current")
+        with closing(sqlite3.connect(directory / "state.sqlite3")) as old, old:
+            old.executescript("""
+                CREATE TABLE observations(id TEXT PRIMARY KEY,data TEXT NOT NULL);
+                CREATE TABLE events(seq INTEGER PRIMARY KEY,id TEXT NOT NULL,happened TEXT NOT NULL,
+                    level TEXT NOT NULL,body TEXT NOT NULL,topic TEXT,topic_region TEXT,sent TEXT);
+            """)
+            old.execute("INSERT INTO observations VALUES (?,?)", ("native", json.dumps(observation)))
+            for happened in ("older", "current"):
+                old.execute("INSERT INTO events(id,happened,level,body,topic,topic_region) VALUES (?,?,?,?,?,?)",
+                            ("native", happened, "Warning", f"Warning | compute / {happened}", "topic", region))
+            capped = dict(observation, limit="quota-constrained")
+            quota = dict(capped, kind="compartment_quota", eligible=False, maximum=50)
+            for row in (capped, quota):
+                old.execute("INSERT INTO observations VALUES (?,?)", (pilot.row_id(row), json.dumps(row)))
+            old.execute("INSERT INTO events(id,happened,level,body,topic,topic_region) VALUES (?,?,?,?,?,?)",
+                        (pilot.row_id(capped), "current", "Warning", "Warning | compute / quota-constrained", "topic", region))
+        self.cfg["notifications"] = {"topic_id":"topic", "region":region, "delivery_mode":"per_scan", "requestable_only":True}
+        with closing(pilot.database(directory)) as migrated, patch("oci.ons.NotificationDataPlaneClient") as ons:
+            pilot.publish_pending(migrated, self.cfg, {}, None)
+            self.assertIn("compute / current", ons.return_value.publish_message.call_args.args[1].body)
+            self.assertNotIn("compute / older", ons.return_value.publish_message.call_args.args[1].body)
+            self.assertEqual(migrated.execute("SELECT request_path,sent IS NOT NULL FROM events ORDER BY seq").fetchall(),
+                             [(None, 0), ("pilot", 1), ("unavailable", 0)])
+            self.cfg["notifications"]["requestable_only"] = False
+            pilot.publish_pending(migrated, self.cfg, {}, None)
+            ons.return_value.publish_message.assert_called_once()
+
+    def test_requestable_only_requires_boolean_and_digest_delivery(self):
+        path = self.directory / "config.json"
+        topic = {"topic_id":"topic", "region":"us-ashburn-1"}
+        for mode, setting in (("per_region", True), ("per_scan", "false"), ("per_scan", 1)):
+            with self.subTest(mode=mode, setting=setting):
+                path.write_text(json.dumps({"notifications":dict(topic, delivery_mode=mode, requestable_only=setting)}))
+                with self.assertRaisesRegex(ValueError, "requestable_only"):
+                    pilot.settings(path)
+        path.write_text(json.dumps({"notifications":dict(topic, delivery_mode="per_scan", requestable_only=True)}))
+        self.assertIs(pilot.settings(path)["notifications"]["requestable_only"], True)

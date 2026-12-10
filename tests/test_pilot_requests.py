@@ -57,6 +57,50 @@ class RequestTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             requests._request(self.db, self.args, self.loaded, reader)
 
+    def test_request_path_uses_submission_scope_and_measured_evidence(self):
+        region = "us-ashburn-1"
+        measured = dict(self.obs, region=region, api_region=region, scope=region)
+        for changes, expected in [
+            ({}, "pilot"),
+            (dict(scope_type="GLOBAL", scope=self.tenant, region="GLOBAL"), "pilot"),
+            (dict(scope_type="AD", scope="example:AD-1", availability_domain="example:AD-1"), "pilot"),
+            (dict(effective_quota_value=100), "pilot"),
+            (dict(effective_quota_value=60), "unavailable"),
+            (dict(region="unknown-region", scope="unknown-region"), "unavailable"),
+            (dict(scope_type="GLOBAL", scope=self.tenant, region="GLOBAL", api_region=None), "unavailable"),
+            (dict(scope_type="AD", scope="example:AD-1", availability_domain=None), "unavailable"),
+            (dict(tenancy="ocid1.tenancy.oc2..example", compartment="ocid1.tenancy.oc2..example"), "unavailable"),
+            (dict(tenancy="demo", compartment="demo"), "unavailable"),
+            (dict(compartment="child"), "unavailable"),
+            (dict(external_location="external"), "unavailable"),
+            (dict(eligible=None), "unavailable"),
+            (dict(status="unavailable", used=None), "unavailable"),
+        ]:
+            with self.subTest(changes=changes):
+                self.assertEqual(requests.request_path(dict(measured, **changes)), expected)
+
+    def test_manual_increase_requires_a_documented_service_and_limit(self):
+        gateway = dict(self.obs, service="vcn", limit="nat-gateway-count", scope_type="PER_VCN",
+                       scope="vcn-1", kind="inventory", eligible=False, status="partial", lower_bound=True)
+        for changes, expected in [
+            ({}, "manual"),
+            (dict(limit="internet-gateway-count"), "fixed"),
+            (dict(limit="other-gateway-count"), "unavailable"),
+            (dict(service="other"), "unavailable"),
+            (dict(kind="compartment_quota"), "unavailable"),
+            (dict(kind="coverage"), "unavailable"),
+        ]:
+            with self.subTest(changes=changes):
+                self.assertEqual(requests.request_path(dict(gateway, **changes)), expected)
+
+    def test_offline_dashboard_reuses_verified_submission_method(self):
+        region = "us-ashburn-1"
+        row = dict(self.obs, scope=region, region=region)
+        row["request_path"] = requests.request_path(row)
+        with patch.dict("sys.modules", {"oci.regions": None}):
+            self.assertEqual(requests.request_path(row), "pilot")
+            self.assertEqual(requests.request_path(dict(row, status="stale")), "unavailable")
+
     def test_live_region_subscription_count_uses_iam_pagination(self):
         name = "subscribed-region-count"
         obs = dict(self.obs, service="regions", limit=name, region="GLOBAL", scope_type="GLOBAL", scope=self.tenant)

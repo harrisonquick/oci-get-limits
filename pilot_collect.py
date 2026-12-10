@@ -171,6 +171,8 @@ def _observe(client, config, signer, row, definition, allow_tree_inventory=True,
         used = None
         note = note or "OCI returned no usage measurement."
     row.update(used=used, source=source, status=status)
+    if effective is not None:
+        row["effective_quota_value"] = effective
     notes = [note] if note else []
     if definition is None:
         notes.append("Limit definition and increase eligibility are unknown.")
