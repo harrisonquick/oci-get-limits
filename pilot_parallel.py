@@ -97,6 +97,10 @@ class ReadGate:
                 return operation(*args, retry_strategy=self.no_retry, **kwargs)
             except Exception as exc:
                 throttled = getattr(exc, "status", None) == 429
+                if throttled:
+                    record = getattr(self.progress, "record_429", None)
+                    if callable(record):
+                        record()
                 if not throttled and (attempt == MAX_ATTEMPTS or not _transient(exc)):
                     raise
                 base = BASE_BACKOFF * 2 ** (attempt - 1)
@@ -180,6 +184,8 @@ def prefetch(keys, reader, progress, stage):
     try:
         while len(results) < total:
             while len(futures) < reader.capacity:
+                if reader.cancelled:
+                    raise CancelledError()
                 key = next(source, None)
                 if key is None:
                     break
@@ -195,6 +201,8 @@ def prefetch(keys, reader, progress, stage):
                     key = futures.pop(future)
                     try:
                         results[key] = future.result()
+                    except CancelledError:
+                        raise
                     except Exception as exc:
                         results[key] = exc
                         if isinstance(exc, AvailabilityThrottled):

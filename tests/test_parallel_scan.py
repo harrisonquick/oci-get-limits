@@ -210,6 +210,7 @@ class ThrottleTest(unittest.TestCase):
         self.assertGreaterEqual(self.started[2] - self.started[1], self.parallel.THROTTLED_INTERVAL)
 
     def test_exhausted_429_aborts_later_regional_reads_without_hitting_the_api(self):
+        self.reader.progress = Mock()
         attempts = self.parallel.MAX_ATTEMPTS
         self.outcomes = [self.error(429) for _ in range(attempts)]
         with self.assertRaises(pilot_collect.oci.exceptions.ServiceError):
@@ -222,6 +223,7 @@ class ThrottleTest(unittest.TestCase):
             self.read("later")
         self.assertEqual(skipped.exception.status, 429)
         self.assertEqual(len(self.started), attempts)
+        self.assertEqual(self.reader.progress.record_429.call_count, attempts)
 
     def test_oversized_retry_after_stops_without_violating_server_cooldown(self):
         self.outcomes = [self.error(429, {"retry-after": str(int(self.parallel.MAX_WAIT) + 60)})]
@@ -231,6 +233,19 @@ class ThrottleTest(unittest.TestCase):
             self.read("later")
         self.assertEqual(len(self.started), 1)
         self.assertEqual(self.started[0], self.clock)
+
+    def test_cancelled_prefetch_propagates_without_more_reads(self):
+        keys = [("example", f"limit-{i}", "root", None, None) for i in range(24)]
+
+        def stop(*args, **kwargs):
+            self.reader.cancel()
+            raise CancelledError()
+
+        self.client.get_resource_availability.side_effect = stop
+        with self.assertRaises(CancelledError):
+            self.parallel.prefetch(keys, self.reader, None, "")
+        self.assertGreaterEqual(self.client.get_resource_availability.call_count, 1)
+        self.assertLessEqual(self.client.get_resource_availability.call_count, self.reader.capacity)
 
     def test_retry_after_parses_http_date_and_ignores_malformed_header(self):
         future = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=20)

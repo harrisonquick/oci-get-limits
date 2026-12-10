@@ -21,6 +21,7 @@ BASE = Path(__file__).resolve().parent
 DEFAULT_DIR = Path.home() / ".local/state/oci-limit-pilot"
 DEFAULT_WORKERS = 4
 WORKER_COUNTS = range(1, 9)
+REGION_COUNTS = range(1, 5)
 DEFAULT_POLICY = {"warn_percent": 80, "critical_percent": 90,
                   "warn_remaining": None, "critical_remaining": None, "enabled": True}
 MATCH_KEYS = {"service", "limit", "region", "scope", "kind", "compartment", "subscription"}
@@ -56,12 +57,16 @@ def settings(path=None):
     cfg = json.loads(Path(path).expanduser().read_text()) if path else {}
     allowed = {"regions", "services", "compartments", "subscription_id", "thresholds",
                "rules", "ocir", "notifications", "stale_after_hours", "email", "complete_policy_inventory",
-               "inventory_settings_file", "complete_inventory", "workers"}
+               "inventory_settings_file", "complete_inventory", "workers", "parallel_regions"}
     if not isinstance(cfg, dict) or set(cfg) - allowed:
         raise ValueError("Unrecognized top-level setting in pilot configuration")
     workers = cfg.get("workers", DEFAULT_WORKERS)
     if type(workers) is not int or workers not in WORKER_COUNTS:
         raise ValueError("workers must be an integer from 1 to 8")
+    if "parallel_regions" in cfg:
+        count = cfg["parallel_regions"]
+        if type(count) is not int or count not in REGION_COUNTS:
+            raise ValueError("parallel_regions must be an integer from 1 to 4")
     for key in ("services", "compartments"):
         value = cfg.get(key, [])
         if not isinstance(value, list) or not all(isinstance(x, str) and x for x in value):
@@ -400,7 +405,7 @@ def auth(args):
 
 def resolve_regions(oci, config, signer, requested):
     if requested != "all":
-        return list(dict.fromkeys(requested))
+        return list(dict.fromkeys(region.strip() for region in requested))
     client = oci.identity.IdentityClient(config, signer=signer) if signer else oci.identity.IdentityClient(config)
     subscriptions = oci.pagination.list_call_get_all_results(client.list_region_subscriptions, config["tenancy"]).data
     ready = sorted({s.region_name for s in subscriptions if s.status == "READY"})
@@ -509,10 +514,12 @@ def scan(args, conn, directory, cfg):
             progress("Loading the OCI SDK and authenticating")
             from limits_inventory import collector
             import pilot_collect
-            import pilot_ocir
+            from pilot_regions import collect_additional, collect_regions
             settings_file = cfg.get("inventory_settings_file", BASE / "limits-settings.conf")
             cfg = {**cfg, "inventory_settings": collector.load_script_settings(settings_file),
                    "workers": getattr(args, "workers", None) or cfg["workers"]}
+            if getattr(args, "parallel_regions", None) is not None:
+                cfg["parallel_regions"] = args.parallel_regions
             sdk, config, signer = auth(args)
             if getattr(args, "quick", False):
                 cfg = quick_scan_settings(cfg, config)
@@ -535,16 +542,24 @@ def scan(args, conn, directory, cfg):
                                    "eligible":False, "used":None, "maximum":None, "status":"error",
                                    "source":"IAM.ListRegionSubscriptions",
                                    "note":f"Region discovery failed ({type(exc).__name__}). Scanned the configured region only."}
-            rows = list(pilot_collect.collect_limits(config, signer, regions, cfg, progress=progress))
+            if "parallel_regions" in cfg:
+                from pilot_region_progress import RegionProgress
+                count = min(len(regions), cfg["parallel_regions"])
+                workers = cfg["workers"]
+                progress(f"Scanning up to {count} regions at once with {workers} workers per region "
+                         f"(up to {count * workers} concurrent reads)")
+                regional = RegionProgress(progress, regions)
+                try:
+                    rows = collect_regions(config, signer, regions, cfg, regional)
+                except KeyboardInterrupt:
+                    progress(regional.summary(interrupted=True))
+                    raise
+                progress(regional.summary())
+            else:
+                rows = list(pilot_collect.collect_limits(config, signer, regions, cfg, progress=progress))
+                rows.extend(collect_additional(config, signer, regions, cfg, rows, progress))
             if discovery_error:
                 rows.append(discovery_error)
-            if cfg.get("ocir", {}).get("enabled", True) and (not cfg.get("services") or "ocir" in cfg["services"]):
-                progress("Reading Container Registry inventory")
-                rows.extend(pilot_ocir.collect_ocir(config, signer, regions, cfg))
-            if cfg.get("email", {}).get("enabled") and (not cfg.get("services") or {"email", "email-delivery"}.intersection(cfg["services"])):
-                progress("Reading Email Delivery metrics")
-                from pilot_email import collect_email
-                rows.extend(collect_email(config, signer, regions, cfg, rows))
             progress("Saving observations and rendering the dashboard")
         store_scan(conn, rows, cfg, principal, regions, utc_now())
         prepare_configured_drafts(conn, cfg)
@@ -569,7 +584,10 @@ def main(argv=None):
     scan_parser.add_argument("--quick", action="store_true",
                              help="Scan VCN and Container Registry in one region, respecting configured filters")
     scan_parser.add_argument("--workers", type=int, choices=WORKER_COUNTS, metavar="1-8",
-                             help="Maximum concurrent availability or service inventory reads (default 4, use 1 for serial)")
+                             help="Maximum concurrent availability or inventory reads per active region (default 4)")
+    scan_parser.add_argument("--parallel-regions", type=int, choices=REGION_COUNTS, metavar="1-4",
+                             help="How many regions to scan at once (default 1). Show progress in region order "
+                                  "and report observed throttles. Use 4 with --workers 4 for up to 16 reads.")
     sub.add_parser("demo", help="Generate an offline dashboard with synthetic observations")
     sub.add_parser("dashboard", help="Regenerate the dashboard from the last committed scan")
     import pilot_requests

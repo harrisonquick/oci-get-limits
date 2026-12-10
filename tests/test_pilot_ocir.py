@@ -1,4 +1,5 @@
 import unittest
+from concurrent.futures import CancelledError
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -63,6 +64,39 @@ class OcirInventoryTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in rows], ["partial", "partial", "measured"])
         self.assertEqual([r["used"] for r in rows], [1, None, 3])
         self.assertNotIn("private message", repr(rows))
+
+    def test_cancellation_between_repository_pages_stops_the_scan(self):
+        self.client.list_container_repositories.return_value = page(count=2, token="next")
+
+        def check_cancelled():
+            if self.client.list_container_repositories.called:
+                raise CancelledError()
+
+        with self.assertRaises(CancelledError):
+            collect_ocir({"tenancy": "tenant"}, None, ["east", "west"], {}, check_cancelled=check_cancelled)
+        self.client.list_container_repositories.assert_called_once()
+        self.factory.assert_called_once()
+
+    def test_cancellation_during_child_discovery_skips_the_next_iam_page(self):
+        denied = RuntimeError()
+        denied.status = 403
+        self.client.list_container_repositories.side_effect = denied
+        sdk = Mock()
+        list_children = sdk.identity.IdentityClient.return_value.list_compartments
+
+        def paginate(operation, *args, **kwargs):
+            operation(*args, **kwargs)
+            operation(*args, page="next", **kwargs)
+
+        def check_cancelled():
+            if list_children.called:
+                raise CancelledError()
+
+        sdk.pagination.list_call_get_all_results.side_effect = paginate
+        with patch.dict("sys.modules", {"oci": sdk}), self.assertRaises(CancelledError):
+            collect_ocir({"tenancy": "tenant"}, None, ["east"], {}, check_cancelled=check_cancelled)
+        list_children.assert_called_once()
+        self.client.list_container_repositories.assert_called_once()
 
     def test_repeated_page_token_and_inconsistent_storage_are_never_summed(self):
         self.client.list_container_repositories.side_effect = [

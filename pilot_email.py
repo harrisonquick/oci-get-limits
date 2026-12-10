@@ -1,5 +1,6 @@
 """Optional rolling 24-hour Email Delivery accepted-message estimate."""
 
+from concurrent.futures import CancelledError
 from datetime import datetime, timedelta, timezone
 
 
@@ -56,7 +57,7 @@ def _buckets(series, expected):
     return values
 
 
-def collect_email(config, signer, regions, options, native_rows):
+def collect_email(config, signer, regions, options, native_rows, *, check_cancelled=None):
     """Estimate accepted-message volume when a regional daily usage value is missing."""
     email = options.get("email") or {}
     enabled = email.get("enabled", False)
@@ -83,6 +84,8 @@ def collect_email(config, signer, regions, options, native_rows):
               and r.get("kind") != "compartment_quota" and not r.get("subscription")]
     rows = []
     for region in dict.fromkeys(regions):
+        if check_cancelled:
+            check_cancelled()
         regional = [r for r in native if r.get("region") == region]
         if any(r.get("compartment") == tenancy and r.get("kind") == "service_limit"
                and r.get("status") == "measured" for r in regional):
@@ -110,24 +113,32 @@ def collect_email(config, signer, regions, options, native_rows):
         if options.get("subscription_id"):
             notes.append("Email metrics cannot isolate the selected subscription.")
         else:
-            _read_region(row, notes, config, signer, region, tenancy, compartments, expected, start, end, complete)
+            _read_region(row, notes, config, signer, region, tenancy, compartments, expected, start, end, complete,
+                         check_cancelled)
         row["note"] = " ".join(notes)
         rows.append(row)
     return rows
 
 
-def _read_region(row, notes, config, signer, region, tenancy, compartments, expected, start, end, complete):
+def _read_region(row, notes, config, signer, region, tenancy, compartments, expected, start, end, complete,
+                 check_cancelled):
     points = []
     failures = []
     try:
         client = _client(config, signer, region)
+    except CancelledError:
+        raise
     except Exception as exc:
         row["status"] = "error"
         notes.append(f"Monitoring client initialization failed ({type(exc).__name__}).")
         return
     for compartment in compartments:
+        if check_cancelled:
+            check_cancelled()
         try:
             points.append(_buckets(_query(client, compartment, tenancy, start, end), expected))
+        except CancelledError:
+            raise
         except Exception as exc:
             status = getattr(exc, "status", None)
             failures.append(f"HTTP {status}" if isinstance(status, int) else type(exc).__name__)

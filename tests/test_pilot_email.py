@@ -1,4 +1,5 @@
 import unittest
+from concurrent.futures import CancelledError
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -75,6 +76,19 @@ class EmailEstimateTest(unittest.TestCase):
         row, = self.collect()
         self.assertEqual((row["status"], row["used"]), ("partial", 24))
         self.assertNotIn("private message", row["note"])
+
+    def test_cancellation_between_compartments_stops_further_queries(self):
+        self.settings["compartments"] = ["team-a", "team-b"]
+
+        def check_cancelled():
+            if self._query.called:
+                raise CancelledError()
+
+        with self.assertRaises(CancelledError):
+            email.collect_email(self.config, None, ["region-a", "region-b"], {"email": self.settings}, [],
+                                check_cancelled=check_cancelled)
+        self._client.assert_called_once()
+        self._query.assert_called_once()
 
     def test_different_series_unknown_allowance_and_subscription_are_unactionable(self):
         self._query.return_value = series() + series()

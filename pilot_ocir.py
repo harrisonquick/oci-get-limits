@@ -2,6 +2,7 @@
 
 import math
 from collections import deque
+from concurrent.futures import CancelledError
 
 
 def _artifacts_client(config, signer, region):
@@ -15,19 +16,24 @@ def _count(value):
     return value if type(value) is int and value >= 0 else None
 
 
-def _visible_children(config, signer, region):
+def _visible_children(config, signer, region, check_cancelled):
     import oci
 
     auth = {"signer": signer} if signer is not None else {}
     tenancy = config["tenancy"]
     identity = oci.identity.IdentityClient({**config, "region": region}, **auth)
+
+    def checked_page(*args, **kwargs):
+        check_cancelled()
+        return identity.list_compartments(*args, **kwargs)
+
     children = oci.pagination.list_call_get_all_results(
-        identity.list_compartments, tenancy, access_level="ACCESSIBLE",
+        checked_page if check_cancelled else identity.list_compartments, tenancy, access_level="ACCESSIBLE",
         compartment_id_in_subtree=True, lifecycle_state="ACTIVE").data
     return list(dict.fromkeys(child.id for child in children if child.id and child.id != tenancy))
 
 
-def _inventory(client, compartment, tenancy):
+def _inventory(client, compartment, tenancy, check_cancelled):
     """Read every page and retain the collection totals separately from its items."""
     repositories = {}
     counts, sizes, seen_pages = set(), set(), set()
@@ -36,6 +42,8 @@ def _inventory(client, compartment, tenancy):
     denied = False
     try:
         while True:
+            if check_cancelled:
+                check_cancelled()
             response = client.list_container_repositories(**args)
             collection = response.data
             counts.add(_count(collection.repository_count))
@@ -53,6 +61,8 @@ def _inventory(client, compartment, tenancy):
                 break
             seen_pages.add(page)
             args["page"] = page
+    except CancelledError:
+        raise
     except Exception as error:
         # SDK error messages can include request URLs and resource details.
         status = getattr(error, "status", None)
@@ -87,7 +97,7 @@ def _row(base, limit, used, maximum, status, note):
     return dict(base, limit=limit, used=used, maximum=maximum, status=status, note=note)
 
 
-def collect_ocir(config, signer, regions, options):
+def collect_ocir(config, signer, regions, options, *, check_cancelled=None):
     """Return scoped observations. Options may be a dictionary or argparse namespace."""
     options = options if isinstance(options, dict) else vars(options)
     ocir = options.get("ocir") or {}
@@ -103,6 +113,8 @@ def collect_ocir(config, signer, regions, options):
     children, discovery_issue = None, None
     rows = []
     for region in dict.fromkeys(regions):
+        if check_cancelled:
+            check_cancelled()
         settings = {**ocir, **ocir.get("region_overrides", {}).get(region, {})}
         repo_limit = _limit(settings, "repository_limit")
         storage_limit = _limit(settings, "storage_gb_limit")
@@ -113,6 +125,8 @@ def collect_ocir(config, signer, regions, options):
         client, init_error = None, None
         try:
             client = _artifacts_client(config, signer, region)
+        except CancelledError:
+            raise
         except Exception as error:
             init_error = f"Could not initialize the OCIR client ({type(error).__name__})."
         reported = set()
@@ -124,7 +138,7 @@ def collect_ocir(config, signer, regions, options):
                         tenancy=tenancy, compartment=compartment, source="OCI Artifacts ListContainerRepositories",
                         eligible=False, kind="inventory")
             repos, size, issue, denied = (({}, None, init_error, False) if init_error
-                                          else _inventory(client, compartment, tenancy))
+                                          else _inventory(client, compartment, tenancy, check_cancelled))
             note = issue or ""
             if issue:
                 status = "partial" if repos else ("unavailable" if denied else "error")
@@ -136,9 +150,11 @@ def collect_ocir(config, signer, regions, options):
             if root and denied and not options.get("compartments"):
                 if children is None:
                     try:
-                        children = _visible_children(config, signer, region)
+                        children = _visible_children(config, signer, region, check_cancelled)
                         if not children:
                             discovery_issue = "IAM returned no visible active child compartments."
+                    except CancelledError:
+                        raise
                     except Exception as exc:
                         children = []
                         discovery_issue = f"IAM could not enumerate accessible compartments ({type(exc).__name__})."

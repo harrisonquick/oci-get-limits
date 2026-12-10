@@ -179,11 +179,53 @@ class PilotTest(unittest.TestCase):
             self.assertEqual(out.getvalue(), "")
             self.assertFalse(any(t.name == "scan-progress" for t in threading.enumerate()))
 
+    def test_cli_selects_region_concurrency_and_writes_dashboard(self):
+        import oci
+        from pilot_regions import collect_regions
+        regions = ["east", "west", "north", "south"]
+        profile = {"tenancy": "test", "user": "reader", "region": "east"}
+        path = self.directory / "settings.json"
+        path.write_text(json.dumps({"regions": [" east", *regions], "parallel_regions": 2, "workers": 3}))
+        with patch.object(pilot, "auth", return_value=(oci, profile, None)), \
+             patch("pilot_regions.collect_regions", autospec=collect_regions, return_value=[]) as scan_regions:
+            for flags, active, workers in (([], 2, 3), (["--parallel-regions", "4", "--workers", "4"], 4, 4),
+                                            (["--parallel-regions", "1"], 1, 3)):
+                with self.subTest(flags=flags), redirect_stdout(StringIO()), redirect_stderr(StringIO()) as progress:
+                    result = pilot.main(["--config", str(path), "--state-dir", str(self.directory), "scan", *flags])
+                    self.assertEqual(result, 0)
+                    _, _, scope, cfg, _ = scan_regions.call_args.args
+                    self.assertEqual((scope, cfg["parallel_regions"], cfg["workers"]), (regions, active, workers))
+                    self.assertIn(f"up to {active * workers} concurrent reads", progress.getvalue())
+                    self.assertTrue((self.directory / "dashboard.html").is_file())
+
     def test_interrupted_scan_reports_exit_130(self):
         for action in ("scan", "demo"):
             with patch.object(pilot, "scan", side_effect=KeyboardInterrupt), redirect_stderr(StringIO()) as err:
                 self.assertEqual(pilot.main(["--state-dir", str(self.directory), action]), 130)
                 self.assertIn("Scan interrupted.", err.getvalue())
+
+    def test_interrupted_regional_scan_keeps_last_snapshot_and_reports_throttles(self):
+        import oci
+        self.store(self.row)
+        profile = {"tenancy": "test", "region": "east", "user": "reader"}
+        saved = pilot.meta(self.db, "scan")
+
+        def interrupt(config, signer, regions, cfg, progress):
+            progress.for_region(1, regions[1]).record_429()
+            raise KeyboardInterrupt
+
+        with patch.object(pilot, "auth", return_value=(oci, profile, None)), \
+             patch.object(pilot, "resolve_regions", return_value=["east", "west"]), \
+             patch("pilot_regions.collect_regions", side_effect=interrupt), \
+             patch.object(pilot, "prepare_configured_drafts") as drafts, \
+             patch.object(pilot, "publish_pending") as publish, redirect_stderr(StringIO()) as err:
+            result = pilot.main(["--state-dir", str(self.directory), "scan", "--parallel-regions", "4"])
+            self.assertEqual(result, 130)
+            self.assertIn("1 HTTP 429", err.getvalue())
+            self.assertIn("in west", err.getvalue())
+            self.assertEqual(pilot.meta(self.db, "scan"), saved)
+            drafts.assert_not_called()
+            publish.assert_not_called()
 
     def test_scan_prepares_only_one_local_draft_after_region_discovery_denial(self):
         import oci
@@ -212,6 +254,8 @@ class PilotTest(unittest.TestCase):
         path = self.directory / "config.json"
         for invalid in ({"rules":[{"typo":1}]}, {"regions":[]}, {"notifications":{"topic_id":"topic"}},
                         {"ocir":{"complete_region_inventory":True}}, {"thresholds":{"warn_percent":95}},
+                        {"parallel_regions": 0}, {"parallel_regions": 5}, {"parallel_regions": True},
+                        {"parallel_regions": 2.5}, {"parallel_regions": "4"},
                         {"workers": 0}, {"workers": 9}, {"workers": True}, {"workers": 1.5}, {"workers": "2"}):
             path.write_text(json.dumps(invalid))
             with self.assertRaises(ValueError):

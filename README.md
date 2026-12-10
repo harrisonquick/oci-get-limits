@@ -20,9 +20,17 @@ python3 -m venv .venv
 
 Omit `--quick` to scan all ready subscribed regions. The terminal shows progress, then prints the dashboard path. Quick scans have separate state by default. Use `--state-dir DIR` per identity and scope. Keep the dashboard and SQLite database private. Instance principals can use `--instance-principal`.
 
-The scanner visits one region at a time. It uses the Limits API first, including a reported usage of zero. Michael’s collectors then read only the resources needed for missing usage or additional measurements. Progress shows which service needs inventory and how many measurements it is collecting.
+The scanner uses the Limits API first, including a reported usage of zero. Michael’s collectors read the resources needed for missing usage or additional measurements.
 
-Up to **four reads run concurrently** during the Limits availability and service inventory stages. Use `scan --workers 2` to reduce load, `scan --workers 1` for serial reads, or set `"workers": 2` in your JSON. On HTTP 429 the affected endpoint shares a cooldown across workers, honors `Retry-After`, and slows to one worker. The scanner allows three attempts with exponential backoff and jitter. Persistent throttling or a requested wait over 60 seconds suspends reads to that endpoint for the rest of the region. Missing measurements appear under **Coverage gaps**. [OCI request throttling](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/usingapi.htm#RequestThrottling)
+By default one region runs at a time with up to four read workers. This command scans **four regions at once with four workers each** (up to 16 concurrent reads).
+
+```sh
+.venv/bin/python pilot.py --profile DEFAULT scan --parallel-regions 4 --workers 4
+```
+
+`--parallel-regions` (1–4) groups terminal output in scan order. When one region finishes, the next shows its current stage or its completed results. Each region reports observed HTTP 429s during Limits availability and supplemental service inventory reads. The final summary includes time to the first observed 429 across regions. To compare with one region at a time, run the same command with `--parallel-regions 1`. Both options can also be set in JSON as `parallel_regions` and `workers`.
+
+After a 429, workers for the affected endpoint honor `Retry-After`, back off with jitter, and slow to one worker. Three throttled attempts or a requested wait over 60 seconds suspend reads to that endpoint for the region. Missing measurements appear under **Coverage gaps**. [OCI request throttling](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/usingapi.htm#RequestThrottling)
 
 ## Configure alerts
 
