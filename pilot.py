@@ -23,7 +23,7 @@ BASE = Path(__file__).resolve().parent
 DEFAULT_DIR = Path.home() / ".local/state/oci-limit-pilot"
 DEFAULT_WORKERS = 4
 WORKER_COUNTS = range(1, 9)
-REGION_COUNTS = range(1, 5)
+REGION_COUNTS = range(1, 9)
 DEFAULT_POLICY = {"warn_percent": 80, "critical_percent": 90,
                   "warn_remaining": None, "critical_remaining": None, "enabled": True}
 MATCH_KEYS = {"service", "limit", "region", "scope", "kind", "compartment", "subscription"}
@@ -68,7 +68,7 @@ def settings(path=None):
     if "parallel_regions" in cfg:
         count = cfg["parallel_regions"]
         if type(count) is not int or count not in REGION_COUNTS:
-            raise ValueError("parallel_regions must be an integer from 1 to 4")
+            raise ValueError(f"parallel_regions must be an integer from 1 to {REGION_COUNTS[-1]}")
     for key in ("services", "compartments"):
         value = cfg.get(key, [])
         if not isinstance(value, list) or not all(isinstance(x, str) and x for x in value):
@@ -726,9 +726,9 @@ def main(argv=None):
                              help="Scan VCN and Container Registry in one region, respecting configured filters")
     scan_parser.add_argument("--workers", type=int, choices=WORKER_COUNTS, metavar="1-8",
                              help="Maximum concurrent availability or inventory reads per active region (default 4)")
-    scan_parser.add_argument("--parallel-regions", type=int, choices=REGION_COUNTS, metavar="1-4",
+    scan_parser.add_argument("--parallel-regions", type=int, choices=REGION_COUNTS, metavar=f"1-{REGION_COUNTS[-1]}",
                              help="How many regions to scan at once (default 1). Show progress in region order "
-                                  "and report observed throttles. Use 4 with --workers 4 for up to 16 reads.")
+                                  "and report observed throttles. Use 8 with --workers 4 for up to 32 reads.")
     sub.add_parser("demo", help="Generate an offline dashboard with synthetic observations")
     sub.add_parser("dashboard", help="Regenerate the dashboard from the last committed scan")
     import pilot_requests

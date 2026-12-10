@@ -82,6 +82,38 @@ class RegionEngineTest(unittest.TestCase):
             self.report[region].complete.assert_called_once()
             self.assertEqual(len(self.report[region].complete.call_args.args[0]), 8)
 
+    def test_eight_regions_refill_one_slot_before_first_region_finishes(self):
+        regions = [f"region-{i}" for i in range(9)]
+        first_eight = Barrier(8, timeout=8)
+        ninth_started = Event()
+        active = set()
+        lock = Lock()
+
+        def collect(config, signer, selected, *args, **kwargs):
+            region, = selected
+            with lock:
+                active.add(region)
+            try:
+                if region == regions[-1]:
+                    with lock:
+                        # Only the second region was allowed to finish before the ninth started.
+                        self.assertEqual(active, set(regions) - {regions[1]})
+                else:
+                    first_eight.wait()
+                    if region != regions[1]:
+                        self.assertTrue(ninth_started.wait(8), "the queued region must start as a slot opens")
+                return [dict(region=region, scope=region, service="test-service", limit="items",
+                             compartment="root", kind="service_limit")]
+            finally:
+                if region == regions[-1]:
+                    ninth_started.set()
+                with lock:
+                    active.remove(region)
+
+        with patch.object(pilot_collect, "collect_limits", side_effect=collect):
+            rows = self.scan(regions, parallel_regions=8)
+        self.assertEqual([row["region"] for row in rows], regions)
+
     def test_global_retry_and_first_complete_quota_match_serial(self):
         names = [("shared", "GLOBAL"), ("local", "REGION")]
         regions = ["first", "second", "third"]

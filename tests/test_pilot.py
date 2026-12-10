@@ -260,13 +260,14 @@ class PilotTest(unittest.TestCase):
     def test_cli_selects_region_concurrency_and_writes_dashboard(self):
         import oci
         from pilot_regions import collect_regions
-        regions = ["east", "west", "north", "south"]
+        regions = ["east", "west", "north", "south", "a", "b", "c", "d"]
         profile = {"tenancy": "test", "user": "reader", "region": "east"}
         path = self.directory / "settings.json"
-        path.write_text(json.dumps({"regions": [" east", *regions], "parallel_regions": 2, "workers": 3}))
+        path.write_text(json.dumps({"regions": [" east", *regions], "parallel_regions": 8, "workers": 3}))
         with patch.object(pilot, "auth", return_value=(oci, profile, None)), \
              patch("pilot_regions.collect_regions", autospec=collect_regions, return_value=[]) as scan_regions:
-            for flags, active, workers in (([], 2, 3), (["--parallel-regions", "4", "--workers", "4"], 4, 4),
+            for flags, active, workers in (([], 8, 3), (["--parallel-regions", "8", "--workers", "4"], 8, 4),
+                                            (["--parallel-regions", "4"], 4, 3),
                                             (["--parallel-regions", "1"], 1, 3)):
                 with self.subTest(flags=flags), redirect_stdout(StringIO()), redirect_stderr(StringIO()) as progress:
                     result = pilot.main(["--config", str(path), "--state-dir", str(self.directory), "scan", *flags])
@@ -332,7 +333,7 @@ class PilotTest(unittest.TestCase):
         path = self.directory / "config.json"
         for invalid in ({"rules":[{"typo":1}]}, {"regions":[]}, {"notifications":{"topic_id":"topic"}},
                         {"ocir":{"complete_region_inventory":True}}, {"thresholds":{"warn_percent":95}},
-                        {"parallel_regions": 0}, {"parallel_regions": 5}, {"parallel_regions": True},
+                        {"parallel_regions": 0}, {"parallel_regions": 9}, {"parallel_regions": True},
                         {"parallel_regions": 2.5}, {"parallel_regions": "4"},
                         {"workers": 0}, {"workers": 9}, {"workers": True}, {"workers": 1.5}, {"workers": "2"}):
             path.write_text(json.dumps(invalid))

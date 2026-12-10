@@ -80,8 +80,8 @@ def collect_additional(config, signer, regions, options, native, report, check=N
 def collect_regions(config, signer, regions, options, progress, *, on_region=None):
     """Collect each resolved region with its own worker budget. Only return after all jobs succeed."""
     concurrency = options.get("parallel_regions", 1)
-    if type(concurrency) is not int or not 1 <= concurrency <= 4:
-        raise ValueError("parallel_regions must be an integer from 1 to 4")
+    if type(concurrency) is not int or not 1 <= concurrency <= 8:
+        raise ValueError("parallel_regions must be an integer from 1 to 8")
     regions = list(dict.fromkeys(regions))
     if not regions:
         return []
